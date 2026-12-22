@@ -379,6 +379,8 @@ def main():
                         ath, atl = max(m["h"]), min(m["l"])
                 row = quote_row(s, was.get("name") or res["meta"].get("shortName") or s.split(":")[-1], b, ath, atl)
                 row["st"] = carry(b, len(through(b, whole(y))["d"]))
+            elif days and days[-1] >= (date.fromisoformat(on) - timedelta(days=7)).isoformat():  # a last price and no history
+                row = {**{k: None for k in was}, "symbol": s, "ticker": s.split(":")[-1], "name": was.get("name"), "date": days[-1], "close": by[days[-1]]}
         if row:
             rows[s] = row
         else:
@@ -391,7 +393,7 @@ def main():
     split = [k for k, t in tail.items() if t["b"] in closes.get(source[k], ({}, {}))[1] and abs(closes[source[k]][1][t["b"]] / t["bc"] - 1) > .01]
     due = list(dict.fromkeys(tail[k]["p"] for k in split))
     for k in source:
-        if k not in tail:
+        if k not in tail and len(closes.get(source[k], ({}, {}))[1]) > 1:
             p = next((p for p in sorted(packs) if len(packs[p]) < PACK), f"{len(packs):02d}")
             packs.setdefault(p, []).append(k)
             due = [p] + [x for x in due if x != p]

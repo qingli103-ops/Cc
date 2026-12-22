@@ -191,6 +191,16 @@ class NightTest(unittest.TestCase):
         self.assertEqual(self.chart_rows("CCC")[-1][0], self.days[-2])
         self.assertEqual([r["symbol"] for r in self.saved["snap/latest"]["custom"]], ["NYSE:CCC"])
 
+    def test_a_ticker_with_a_price_but_no_history_never_holds_up_the_rest(self):
+        self.bars["2YY=F"] = {k: v[-2:-1] for k, v in self.bars["AAA"].items()}
+        self.night(self.days[-3])
+        self.saved["snap/latest"]["quotes"].append({"symbol": "TVC:US02Y", "close": None})
+        d, man, _ = self.night(self.days[-2])
+        self.assertIn("packs/00", [w["path"] for w in man["writes"]])
+        row = self.saved["snap/latest"]["quotes"][-1]
+        self.assertEqual((row["symbol"], row["date"], row["close"]), ("TVC:US02Y", self.days[-2], self.bars["AAA"]["c"][-2]))
+        self.assertNotIn("US02Y", self.saved["feed/days"]["t"])
+
     def test_nothing_goes_up_twice_or_when_the_source_is_silent(self):
         self.night(self.days[-2])
         self.assertIn("no session has finished", self.night(self.days[-2])[1]["hold"])
