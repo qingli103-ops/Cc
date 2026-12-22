@@ -4,17 +4,17 @@ Builds the closing prices the equity monitor page opens on: one run after each U
 Python standard library only. Data: Yahoo Finance; S&P 500 members from `datasets/s-and-p-500-companies`.
 
 ```bash
-python3 equity-monitor/refresh_feed.py --out OUT --saved snap=PATH feed=PATH user=PATH
+python3 equity-monitor/refresh_feed.py --out OUT --saved feed=PATH user=PATH
 ```
 
-`PATH` is a folder of `ID.json` documents, or one file of `{id, data}` lines: what the page stores now. `snap/latest` is
+`PATH` is a folder of `ID.json` documents, or one file of `{id, data}` lines: what the page stores now. `feed/core` is
 required, since it lists the symbols; `user` adds the tickers on the watchlist and in the portfolio.
 
 A run asks for about 90 answers and writes four documents, 600 to 700 KB in all:
 
 | Document | What |
 | --- | --- |
-| `snap/latest` | quotes and technical columns, index bars, breadth |
+| `feed/core` | quotes and technical columns, index bars, breadth |
 | `feed/extra` | breadth, headlines, exchange of each ticker |
 | `feed/days` | the sessions since each ticker's history was last rebuilt, and which `packs` document holds it |
 | `packs/NN` | two years of daily bars for twelve tickers; one of these a night is rebuilt, in turn |
@@ -25,7 +25,7 @@ open stops at the day before.
 ## Upload
 
 ```bash
-python3 equity-monitor/upload_list.py --out OUT --versions snap/latest=5 feed/extra=3 feed/days=7 packs/00=2
+python3 equity-monitor/upload_list.py --out OUT --versions feed/core=5 feed/extra=3 feed/days=7 packs/00=2
 ```
 
 It prints the writes for the ArtifactData tool's `batch` action, each with the version it replaces, or says why nothing

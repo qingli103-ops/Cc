@@ -1,6 +1,6 @@
 """Prints the writes that upload a finished refresh, as the ArtifactData tool's batch action takes them.
 
-    python3 upload_list.py --out OUT --versions snap/latest=5 feed/extra=3 feed/days=7 packs/00=2
+    python3 upload_list.py --out OUT --versions feed/core=5 feed/extra=3 feed/days=7 packs/00=2
 
 Each write carries the version it replaces. A document not named in --versions is written as a new one.
 """

@@ -130,7 +130,7 @@ class NightTest(unittest.TestCase):
         source = source or Source(self.bars, day)
         d = tempfile.mkdtemp()
         store = dict(self.saved)
-        store.setdefault("snap/latest", {"quotes": [{"symbol": "SP:SPX", "name": "S&P 500", "ath": 9e9, "atl": 1}, {"symbol": "NASDAQ:AAA", "name": "A", "ath": 9e9, "atl": 1}], "events": [{"id": "e"}]})
+        store.setdefault("feed/core", {"quotes": [{"symbol": "SP:SPX", "name": "S&P 500", "ath": 9e9, "atl": 1}, {"symbol": "NASDAQ:AAA", "name": "A", "ath": 9e9, "atl": 1}], "events": [{"id": "e"}]})
         if listed:
             store["user/monitor"] = {"tickers": list(listed)}
         for path, doc in store.items():
@@ -161,20 +161,20 @@ class NightTest(unittest.TestCase):
                 self.assertEqual(man["hold"], "")
         self.assertEqual(sum("range=5y" in u for u in src.asked), 0)
         b = self.bars["AAA"]
-        want, got = quote_row("NASDAQ:AAA", "A", b, 9e9, 1), self.saved["snap/latest"]["quotes"][1]
+        want, got = quote_row("NASDAQ:AAA", "A", b, 9e9, 1), self.saved["feed/core"]["quotes"][1]
         for k, v in want.items():
             if k != "rvol" and v is not None:  # one volume of the ten is missing after the missed night
                 self.assertAlmostEqual(got[k], v, 3, k) if isinstance(v, float) else self.assertEqual(got[k], v, k)
         self.assertEqual(self.chart_rows("AAA"), [(d, float(f"{c:.6g}")) for d, c in zip(b["d"], b["c"])][-len(self.chart_rows("AAA")):])
-        self.assertEqual([x["date"] for x in self.saved["snap/latest"]["spx_daily"]][-1], self.days[-1])
-        self.assertEqual(self.saved["snap/latest"]["events"], [{"id": "e"}])
+        self.assertEqual([x["date"] for x in self.saved["feed/core"]["spx_daily"]][-1], self.days[-1])
+        self.assertEqual(self.saved["feed/core"]["events"], [{"id": "e"}])
 
     def test_a_night_without_whole_bars_still_has_high_low_and_close(self):
         """Tickers off the page's own lists get their open a few nights later."""
         real = rf.ranges_of
         with mock.patch.object(rf, "PACK", 1):
             self.night(self.days[-3], listed=["NYSE:DDD"])
-            self.saved["snap/latest"]["custom"] = []
+            self.saved["feed/core"]["custom"] = []
             with mock.patch.object(rf, "ranges_of", side_effect=lambda f, names, into: real(f, [n for n in names if n != "DDD"], into)):
                 self.night(self.days[-2])
             t, b = self.saved["feed/days"]["t"]["DDD"], self.bars["DDD"]
@@ -189,15 +189,15 @@ class NightTest(unittest.TestCase):
         self.night(self.days[-2], Source({**self.bars, "AAA": half}, self.days[-2]), listed=["NYSE:CCC"])
         self.assertAlmostEqual(self.chart_rows("AAA")[0][1], float(f"{half['c'][0]:.6g}"), 3)
         self.assertEqual(self.chart_rows("CCC")[-1][0], self.days[-2])
-        self.assertEqual([r["symbol"] for r in self.saved["snap/latest"]["custom"]], ["NYSE:CCC"])
+        self.assertEqual([r["symbol"] for r in self.saved["feed/core"]["custom"]], ["NYSE:CCC"])
 
     def test_a_ticker_with_a_price_but_no_history_never_holds_up_the_rest(self):
         self.bars["2YY=F"] = {k: v[-2:-1] for k, v in self.bars["AAA"].items()}
         self.night(self.days[-3])
-        self.saved["snap/latest"]["quotes"].append({"symbol": "TVC:US02Y", "close": None})
+        self.saved["feed/core"]["quotes"].append({"symbol": "TVC:US02Y", "close": None})
         d, man, _ = self.night(self.days[-2])
         self.assertIn("packs/00", [w["path"] for w in man["writes"]])
-        row = self.saved["snap/latest"]["quotes"][-1]
+        row = self.saved["feed/core"]["quotes"][-1]
         self.assertEqual((row["symbol"], row["date"], row["close"]), ("TVC:US02Y", self.days[-2], self.bars["AAA"]["c"][-2]))
         self.assertNotIn("US02Y", self.saved["feed/days"]["t"])
 
@@ -215,11 +215,11 @@ class NightTest(unittest.TestCase):
     def test_lists_each_write_with_the_version_it_replaces(self):
         d, man, _ = self.night(self.days[-1])
         said = []
-        with mock.patch.object(sys, "argv", ["x", "--out", d, "--versions", "snap/latest=9"]), mock.patch("builtins.print", side_effect=said.append):
+        with mock.patch.object(sys, "argv", ["x", "--out", d, "--versions", "feed/core=9"]), mock.patch("builtins.print", side_effect=said.append):
             upload_list.main()
         out = json.loads(said[0])
         self.assertEqual({(w["collection"], w["doc_id"], w.get("if_version")) for w in out},
-                         {("snap", "latest", 9), ("feed", "extra", None), ("feed", "days", None), ("packs", "00", None)})
+                         {("feed", "core", 9), ("feed", "extra", None), ("feed", "days", None), ("packs", "00", None)})
         self.assertTrue(all(os.path.exists(w["file_path"]) for w in out))
 
     def test_follows_the_watchlist_and_portfolio(self):

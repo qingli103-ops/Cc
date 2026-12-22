@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
 """Build the closing prices the equity monitor page opens on. Standard library only.
 
-    python3 refresh_feed.py --out DIR --saved snap=PATH feed=PATH user=PATH
+    python3 refresh_feed.py --out DIR --saved feed=PATH user=PATH
 
 Run once after the US close. A run asks for about 90 answers, most of them for many tickers at once, and writes four
 documents, so uploading them takes one step:
 
-snap/latest      quotes and technical columns, index bars, breadth
+feed/core        quotes and technical columns, index bars, breadth
 feed/extra       breadth, headlines, exchange of each ticker
 feed/days        the sessions since each ticker's saved history was last rebuilt, and which history document holds it
 packs/NN         two years of daily bars for twelve tickers. One of these a night is rebuilt, in turn; at once after a
@@ -266,7 +266,7 @@ def short(x):
 
 
 def read_saved(specs):
-    """{"snap/latest": (document, version)} from the page's collections: snap=/path feed=/path.
+    """{"feed/core": (document, version)} from the page's collections: feed=/path user=/path.
 
     A path is a folder of ID.json documents, or one file with a line for each {"id", "data", "version"}.
     """
@@ -300,15 +300,15 @@ def listed(saved):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", required=True)
-    ap.add_argument("--saved", nargs="+", required=True, help="the page's collections as saved files: snap=PATH feed=PATH user=PATH")
+    ap.add_argument("--saved", nargs="+", required=True, help="the page's collections as saved files: feed=PATH user=PATH")
     ap.add_argument("--minutes", type=float, default=15, help="stop asking after this long and keep last good values")
     ap.add_argument("--pause", type=float, default=0.5)
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
     saved = read_saved(a.saved)
-    prev, prevx, prevd = (saved.get(k, ({}, 0))[0] for k in ("snap/latest", "feed/extra", "feed/days"))
+    prev, prevx, prevd = (saved.get(k, ({}, 0))[0] for k in ("feed/core", "feed/extra", "feed/days"))
     if not prev.get("quotes"):
-        sys.exit("needs the page's snap/latest document: it lists which symbols the page shows")
+        sys.exit("needs the page's feed/core document: it lists which symbols the page shows")
     feed = Feed(os.path.join(a.out, "cache"), a.pause, a.minutes, 3600)
     made = datetime.now(timezone.utc).replace(microsecond=0)
     on = last_finished(made)
@@ -451,7 +451,7 @@ def main():
     as_rows = lambda k: [{"date": d, "c": c} for d, c in br.get(k) or []]  # noqa: E731
     hold = ("the source did not answer for the S&P 500" if not cal else f"no session has finished since {asof}, which is already saved" if prevd.get("asof") == asof
             else f"only {len(rows)} of {len(core)} symbols were refreshed" if len(rows) < 0.9 * len(core) else "")
-    docs["snap/latest"] = {
+    docs["feed/core"] = {
         "asof": asof, "made": stamp, "source": "Yahoo Finance daily bars. EMA, SMA, ATR 14, RSI 14, Bollinger 20/2 and Keltner 20/2 worked out from them. "
         "The 2-year yield is the CME 2-year yield future.",
         "breadth_note": f"Share of {br.get('n', 0)} S&P 500 members above their 50- and 200-day averages, and members up minus members down each day.",
