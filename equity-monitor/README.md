@@ -1,33 +1,35 @@
 # Equity monitor feed
 
-Builds the saved prices the equity monitor page opens on, so the page never waits for a live connector.
-Python standard library only. Data: Yahoo Finance, delayed; S&P 500 members from `datasets/s-and-p-500-companies`.
+Builds the closing prices the equity monitor page opens on: one run after each US close, no live connector.
+Python standard library only. Data: Yahoo Finance; S&P 500 members from `datasets/s-and-p-500-companies`.
 
 ```bash
-python3 equity-monitor/refresh_feed.py --prev PREV --out OUT --mode full
+python3 equity-monitor/refresh_feed.py --out OUT --saved snap=PATH feed=PATH user=PATH
 ```
 
-| Mode | When | Requests | What |
-| --- | --- | --- | --- |
-| `quick` | during market hours | about 70 | prices, breadth, market headlines, today's 5-minute bars for the main tickers |
-| `full` | once a day after the close | about 400 | the above plus every chart ticker's daily bars and 20 sessions of 5-minute bars |
+`PATH` is a folder of `ID.json` documents, or one file of `{id, data}` lines: what the page stores now. `snap/latest` is
+required, since it lists the symbols; `user` adds the tickers on the watchlist and in the portfolio.
 
-`PREV` holds what the page stores now, saved as `snap__latest.json` (required: it lists the symbols),
-`feed__extra.json` and `feed__today.json`. Instead of `--prev`, pass the page's collections as downloaded files:
-`--saved snap=PATH feed=PATH dash=PATH user=PATH`; `dash` and `user` add the tickers on the watchlist and in the portfolio.
-Each path is one file of `{id, data, version}` lines or a folder of `ID.json` documents.
-`--symbols NYSE:BA,NASDAQ:AMD` adds others by hand.
+A run asks for about 90 answers and writes four documents, 600 to 700 KB in all:
+
+| Document | What |
+| --- | --- |
+| `snap/latest` | quotes and technical columns, index bars, breadth |
+| `feed/extra` | breadth, headlines, exchange of each ticker |
+| `feed/days` | the sessions since each ticker's history was last rebuilt, and which `packs` document holds it |
+| `packs/NN` | two years of daily bars for twelve tickers; one of these a night is rebuilt, in turn |
+
+A split or a new ticker has its history rebuilt the same night. Only finished sessions count: a run while the market is
+open stops at the day before.
 
 ## Upload
 
 ```bash
-python3 equity-monitor/upload_list.py --out OUT --saved snap=PATH feed=PATH --batch 1
+python3 equity-monitor/upload_list.py --out OUT --versions snap/latest=5 feed/extra=3 feed/days=7 packs/00=2
 ```
 
-It prints one batch of writes, each with the version it replaces, or says why nothing should go up: the market has not
-traded today, or too few prices came back. A full run also needs `feed5m=PATH snapbars=PATH`.
-Folders carry no versions: give them as `--versions snap/latest=5 feed/extra=3` instead. `--writes` prints the list for
-the ArtifactData tool's `batch` action.
+It prints the writes for the ArtifactData tool's `batch` action, each with the version it replaces, or says why nothing
+should go up: no new session, or too few prices came back.
 
 ## When the source limits requests
 

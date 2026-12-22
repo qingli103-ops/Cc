@@ -8,13 +8,14 @@ import tempfile
 import time
 import unittest
 import urllib.error
+import urllib.parse
 from datetime import date, datetime, timedelta, timezone
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import refresh_feed as rf  # noqa: E402
 import upload_list  # noqa: E402
-from indicators import carry, light_row, quote_row  # noqa: E402
+from indicators import ago, carry, close_row, quote_row  # noqa: E402
 
 
 def bars(n=300, seed=1, daily=False):
@@ -76,115 +77,140 @@ class FeedTest(unittest.TestCase):
             self.assertIsNone(f.get("https://example.com/b"))
         self.assertEqual(f.stats["skipped"], 1)
 
-    def test_a_refused_run_keeps_every_last_good_value(self):
-        b = bars()
-        row = quote_row("NASDAQ:NVDA", "NVIDIA", b, 200, 1)
-        prev = {"asof": "2026-01-02", "quotes": [row], "sectors": [], "custom": [], "pf_quotes": [], "events": [{"id": "e"}],
-                "spx_daily": [{"date": "2026-01-02", "o": 1, "h": 1, "l": 1, "c": 1, "v": 1}]}
-        breadth = {"n": 503, "s5fi": [["2026-01-02", 55.0]], "s5th": [], "add": []}
-        p, o = tempfile.mkdtemp(), tempfile.mkdtemp()
-        save(p, "snap__latest.json", prev)
-        save(p, "feed__extra.json", {"breadth": breadth, "market": [{"id": "n"}], "news": {"NVDA": [{"id": "m"}]}})
-        with mock.patch.object(rf.urllib.request, "urlopen", side_effect=lambda *a, **k: (_ for _ in ()).throw(refused())), \
-                mock.patch.object(sys, "argv", ["x", "--prev", p, "--out", o, "--minutes", "0.01", "--pause", "0"]), mock.patch("builtins.print"):
-            rf.main()
-        s, x = load(o, "snap__latest.json"), load(o, "feed__extra.json")
-        self.assertEqual((s["quotes"][0]["close"], s["asof"], s["events"]), (row["close"], "2026-01-02", [{"id": "e"}]))
-        self.assertEqual((x["breadth"], x["market"], x["news"]), (breadth, [{"id": "n"}], {"NVDA": [{"id": "m"}]}))
 
+class Source:
+    """A stand-in for the price source: daily bars per ticker, answered the way the real one does."""
 
-    def test_a_quick_run_cut_short_keeps_todays_open_and_bars(self):
-        b = bars()
-        full = quote_row("NASDAQ:NVDA", "NVIDIA", b, 200, 1)
-        full["st"] = carry(b, len(b["c"]) - 1)
-        on = b["d"][-1]
-        old_bars = {"d": on, "m": [0], "o": [1], "h": [1], "l": [1], "c": [1], "v": [1]}
-        at = [int(datetime.fromisoformat(d + "T15:00:00").replace(tzinfo=timezone.utc).timestamp()) for d in b["d"]]
-        meta = {"exchangeTimezoneName": "America/New_York", "regularMarketTime": at[-1], "regularMarketDayHigh": b["h"][-1],
-                "regularMarketDayLow": b["l"][-1], "regularMarketVolume": 5, "fiftyTwoWeekHigh": full["hi52"], "fiftyTwoWeekLow": full["lo52"]}
-        spark = {"spark": {"result": [{"symbol": "NVDA", "response": [{"meta": meta, "timestamp": at, "indicators": {"quote": [{"close": b["c"]}]}}]}]}}
-        spy = {"chart": {"result": [{"meta": {}, "timestamp": [at[-1] - at[-1] % 86400 + 52200 + 3600 * h for h in (0, 1)],
-                                     "indicators": {"quote": [{k: [2, 2] for k in ("open", "high", "low", "close", "volume")}]}}]}}
-        p, o = tempfile.mkdtemp(), tempfile.mkdtemp()
-        row = {**full, "symbol": "AMEX:SPY", "ticker": "SPY"}
-        save(p, "snap__latest.json", {"quotes": [full, row], "sectors": [], "custom": [], "pf_quotes": []})
-        save(p, "feed__today.json", {"b": {"NVDA": old_bars}})
+    def __init__(self, bars, until, meta=None):
+        self.bars, self.until, self.meta, self.asked = bars, until, meta or {}, []
 
-        def answer(req, **k):
-            url = req.full_url
-            if "/spark" in url and "NVDA" in url:
-                return Reply(json.dumps(spark).encode())
-            if "/chart/SPY" in url and "5m" in url:
-                return Reply(json.dumps(spy).encode())
-            raise urllib.error.HTTPError(url, 404, "none", {}, None)
-        with mock.patch.object(rf.urllib.request, "urlopen", side_effect=answer), mock.patch("builtins.print"), \
-                mock.patch.object(sys, "argv", ["x", "--prev", p, "--out", o, "--mode", "quick", "--minutes", "1", "--pause", "0"]):
-            rf.main()
-        got = {r["ticker"]: r for r in load(o, "snap__latest.json")["quotes"]}["NVDA"]
-        self.assertEqual((got["day_o"], got["gap"], got["volume"]), (full["day_o"], full["gap"], 5))
-        kept = load(o, "feed__today.json")["b"]
-        self.assertEqual(sorted(kept), ["NVDA", "SPY"])
-        self.assertEqual(kept["NVDA"], old_bars)
+    def ts(self, d):
+        return int(datetime.fromisoformat(d + "T20:00:00").replace(tzinfo=timezone.utc).timestamp())
 
+    def cut(self, name):
+        b = self.bars[name]
+        n = sum(d <= self.until for d in b["d"])
+        return {k: v[:n] for k, v in b.items()}
 
-class PublishTest(unittest.TestCase):
-    """What an unattended run may upload."""
+    def about(self, name):
+        b = self.cut(name)
+        year = sum(d > ago(b["d"][-1], 365) for d in b["d"])
+        return {"exchangeTimezoneName": "America/New_York", "exchangeName": "NMS", "regularMarketTime": self.ts(b["d"][-1]), "regularMarketDayHigh": b["h"][-1],
+                "regularMarketDayLow": b["l"][-1], "regularMarketVolume": b["v"][-1], "fiftyTwoWeekHigh": max(b["h"][-year:]), "fiftyTwoWeekLow": min(b["l"][-year:])}
 
-    def run_quick(self, market_time, answers=True):
-        b = bars()
-        full = {**quote_row("SP:SPX", "S&P 500", b, 200, 1), "st": carry(b, len(b["c"]) - 1)}
-        d = tempfile.mkdtemp()
-        with open(os.path.join(d, "snap"), "w", encoding="utf-8") as h:
-            h.write(json.dumps({"notice": "x", "id": "latest", "version": 7, "data": {"quotes": [full], "sectors": []}}) + "\n")
-        with open(os.path.join(d, "feed"), "w", encoding="utf-8") as h:
-            h.write(json.dumps({"id": "extra", "version": 3, "data": {"market": [{"id": "n"}]}}) + "\n")
-        at = [int(datetime.fromisoformat(x + "T15:00:00").replace(tzinfo=timezone.utc).timestamp()) for x in b["d"]]
-        meta = {"exchangeTimezoneName": "America/New_York", "regularMarketTime": market_time, "regularMarketDayHigh": 1,
-                "regularMarketDayLow": 1, "regularMarketVolume": 5, "fiftyTwoWeekHigh": 9, "fiftyTwoWeekLow": 1}
-        at[-1] = market_time
-        spark = {"spark": {"result": [{"symbol": "^GSPC", "response": [{"meta": meta, "timestamp": at, "indicators": {"quote": [{"close": b["c"]}]}}]}]}}
-
-        def answer(req, **k):
-            if answers and "/spark" in req.full_url and "GSPC" in req.full_url:
-                return Reply(json.dumps(spark).encode())
+    def __call__(self, req, **k):
+        u = urllib.parse.urlparse(req.full_url)
+        q = dict(urllib.parse.parse_qsl(u.query))
+        self.asked.append(req.full_url)
+        if u.path.endswith("/spark"):
+            names = [n for n in q["symbols"].split(",") if n in self.bars]
+            return Reply(json.dumps({"spark": {"result": [{"symbol": n, "response": [{"meta": self.about(n), "timestamp": [self.ts(d) for d in self.cut(n)["d"]],
+                         "indicators": {"quote": [{"close": self.cut(n)["c"]}]}}]} for n in names]}}).encode())
+        name = urllib.parse.unquote(u.path.rsplit("/", 1)[-1])
+        if "/chart/" not in u.path or name not in self.bars:
             raise urllib.error.HTTPError(req.full_url, 404, "none", {}, None)
-        saved = ["snap=" + os.path.join(d, "snap"), "feed=" + os.path.join(d, "feed")]
-        with mock.patch.object(rf.urllib.request, "urlopen", side_effect=answer), mock.patch("builtins.print"), \
-                mock.patch.object(sys, "argv", ["x", "--out", d, "--pause", "0", "--saved", *saved]):
+        last = {"1mo": 21, "2y": 502}.get(q["range"], 9999)
+        long = dict(zip("ohlcv", ("open", "high", "low", "close", "volume")))
+        col = lambda n, ks: {long[k]: self.cut(n)[k][-last:] for k in ks}  # noqa: E731
+        more = [{"symbol": n, **col(n, "ohlc")} for n in q.get("comparisons", "").split(",") if n in self.bars]
+        return Reply(json.dumps({"chart": {"result": [{"meta": self.about(name), "timestamp": [self.ts(d) for d in self.cut(name)["d"][-last:]],
+                     "indicators": {"quote": [col(name, "ohlcv")]}, "comparisons": more}]}}).encode())
+
+
+class NightTest(unittest.TestCase):
+    """Whole runs, one night after another, against the stand-in source."""
+
+    def setUp(self):
+        self.names = ["^GSPC", "AAA", "BBB", "CCC", "DDD"]
+        self.bars = {n: bars(420, i) for i, n in enumerate(self.names)}
+        self.days = self.bars["AAA"]["d"]
+        self.saved = {}
+
+    def night(self, day, source=None, listed=()):
+        source = source or Source(self.bars, day)
+        d = tempfile.mkdtemp()
+        store = dict(self.saved)
+        store.setdefault("snap/latest", {"quotes": [{"symbol": "SP:SPX", "name": "S&P 500", "ath": 9e9, "atl": 1}, {"symbol": "NASDAQ:AAA", "name": "A", "ath": 9e9, "atl": 1}], "events": [{"id": "e"}]})
+        if listed:
+            store["user/monitor"] = {"tickers": list(listed)}
+        for path, doc in store.items():
+            os.makedirs(os.path.join(d, os.path.dirname(path)), exist_ok=True)
+            save(d, path + ".json", doc)
+        where = [f"{c}={os.path.join(d, c)}" for c in {p.split("/")[0] for p in store}]
+        with mock.patch.object(rf.urllib.request, "urlopen", side_effect=source), mock.patch.object(rf, "last_finished", return_value=day), \
+                mock.patch.object(rf, "constituents", return_value=["AAA", "BBB", "CCC", "DDD"]), mock.patch("builtins.print"), \
+                mock.patch.object(sys, "argv", ["x", "--out", d, "--pause", "0", "--minutes", "0.05", "--saved", *where]):
             rf.main()
-        said = []
-        try:
-            with mock.patch.object(sys, "argv", ["x", "--out", d, "--saved", *saved]), mock.patch("builtins.print", side_effect=said.append):
-                upload_list.main()
-        except SystemExit as e:
-            said.append(str(e))
-        return d, said
+        man = load(d, "manifest.json")
+        if not man["hold"]:
+            self.saved.update({w["path"]: load(d, w["file"]) for w in man["writes"]})
+        return d, man, source
+
+    def chart_rows(self, k):
+        """What the page draws: the saved history, then the days after it."""
+        t = self.saved["feed/days"]["t"][k]
+        b = self.saved["packs/" + t["p"]]["t"][k]
+        whole = {(date.fromisoformat(b["start"]) + timedelta(days=n)).isoformat(): c for n, c in zip(b["d"], b["c"])}
+        whole.update({(date.fromisoformat(t["b"]) + timedelta(days=n)).isoformat(): c for n, c in zip(t["d"], t["c"])})
+        return [(d, whole[d]) for d in sorted(whole)]
+
+    def test_nightly_rows_and_charts_equal_a_full_rebuild(self):
+        with mock.patch.object(rf, "PACK", 1):
+            for day in self.days[-8:-5] + self.days[-4:]:  # one night is missed
+                _, man, src = self.night(day)
+                self.assertEqual(man["hold"], "")
+        self.assertEqual(sum("range=5y" in u for u in src.asked), 0)
+        b = self.bars["AAA"]
+        want, got = quote_row("NASDAQ:AAA", "A", b, 9e9, 1), self.saved["snap/latest"]["quotes"][1]
+        for k, v in want.items():
+            if k != "rvol" and v is not None:  # one volume of the ten is missing after the missed night
+                self.assertAlmostEqual(got[k], v, 3, k) if isinstance(v, float) else self.assertEqual(got[k], v, k)
+        self.assertEqual(self.chart_rows("AAA"), [(d, float(f"{c:.6g}")) for d, c in zip(b["d"], b["c"])][-len(self.chart_rows("AAA")):])
+        self.assertEqual([x["date"] for x in self.saved["snap/latest"]["spx_daily"]][-1], self.days[-1])
+        self.assertEqual(self.saved["snap/latest"]["events"], [{"id": "e"}])
+
+    def test_a_night_without_whole_bars_still_has_high_low_and_close(self):
+        """Tickers off the page's own lists get their open a few nights later."""
+        real = rf.ranges_of
+        with mock.patch.object(rf, "PACK", 1):
+            self.night(self.days[-3], listed=["NYSE:DDD"])
+            self.saved["snap/latest"]["custom"] = []
+            with mock.patch.object(rf, "ranges_of", side_effect=lambda f, names, into: real(f, [n for n in names if n != "DDD"], into)):
+                self.night(self.days[-2])
+            t, b = self.saved["feed/days"]["t"]["DDD"], self.bars["DDD"]
+            self.assertEqual([t[k][-1] for k in "ohlc"], [None] + [float(f"{b[k][-2]:.6g}") for k in "hlc"])
+            self.night(self.days[-1])
+        t = self.saved["feed/days"]["t"]["DDD"]
+        self.assertEqual([t[k] for k in "ohlc"], [[float(f"{x:.6g}") for x in b[k][-2:]] for k in "ohlc"])
+
+    def test_a_split_and_a_new_ticker_get_fresh_history_the_same_night(self):
+        self.night(self.days[-3])
+        half = {k: ([x / 2 for x in v] if k in "ohlc" else v) for k, v in self.bars["AAA"].items()}
+        self.night(self.days[-2], Source({**self.bars, "AAA": half}, self.days[-2]), listed=["NYSE:CCC"])
+        self.assertAlmostEqual(self.chart_rows("AAA")[0][1], float(f"{half['c'][0]:.6g}"), 3)
+        self.assertEqual(self.chart_rows("CCC")[-1][0], self.days[-2])
+        self.assertEqual([r["symbol"] for r in self.saved["snap/latest"]["custom"]], ["NYSE:CCC"])
+
+    def test_nothing_goes_up_twice_or_when_the_source_is_silent(self):
+        self.night(self.days[-2])
+        self.assertIn("no session has finished", self.night(self.days[-2])[1]["hold"])
+        before = json.dumps(self.saved)
+        d, man, _ = self.night(self.days[-1], source=lambda *a, **k: (_ for _ in ()).throw(refused()))
+        self.assertIn("did not answer", man["hold"])
+        self.assertEqual(json.dumps(self.saved), before)
+        with mock.patch.object(sys, "argv", ["x", "--out", d]), self.assertRaises(SystemExit) as e:
+            upload_list.main()
+        self.assertIn("DO NOT UPLOAD", str(e.exception))
 
     def test_lists_each_write_with_the_version_it_replaces(self):
-        d, said = self.run_quick(int(time.time()))
-        self.assertEqual(said[0], "BATCH 1 OF 1")
-        self.assertEqual({w["path"]: w.get("ifVersion") for w in json.loads(said[1])}, {"snap/latest": 7, "feed/extra": 3})
-        self.assertTrue(all(os.path.isabs(w["file_path"]) and os.path.exists(w["file_path"]) for w in json.loads(said[1])))
-
-    def test_takes_folders_of_documents_and_versions_by_hand(self):
-        d, _ = self.run_quick(int(time.time()))
-        folder = os.path.join(d, "db", "snap")
-        os.makedirs(folder)
-        save(folder, "latest.json", {"asof": "x"})
-        self.assertEqual(rf.read_saved(["snap=" + folder]), {"snap/latest": ({"asof": "x"}, None)})
+        d, man, _ = self.night(self.days[-1])
         said = []
-        with mock.patch.object(sys, "argv", ["x", "--out", d, "--versions", "snap/latest=9", "feed/extra=4"]), \
-                mock.patch("builtins.print", side_effect=said.append):
+        with mock.patch.object(sys, "argv", ["x", "--out", d, "--versions", "snap/latest=9"]), mock.patch("builtins.print", side_effect=said.append):
             upload_list.main()
-        self.assertEqual({w["path"]: w["ifVersion"] for w in json.loads(said[1])}, {"snap/latest": 9, "feed/extra": 4})
-        with mock.patch.object(sys, "argv", ["x", "--out", d, "--writes", "--versions", "snap/latest=9", "feed/extra=4"]), \
-                mock.patch("builtins.print", side_effect=said.append):
-            upload_list.main()
-        self.assertEqual({(w["collection"], w["doc_id"], w["if_version"]) for w in json.loads(said[3])}, {("snap", "latest", 9), ("feed", "extra", 4)})
-
-    def test_uploads_nothing_on_a_holiday_or_when_the_source_is_silent(self):
-        self.assertIn("DO NOT UPLOAD: the US market has not traded today", self.run_quick(int(time.time()) - 3 * 86400)[1])
-        self.assertIn("DO NOT UPLOAD: the source did not answer for the S&P 500", self.run_quick(0, answers=False)[1])
+        out = json.loads(said[0])
+        self.assertEqual({(w["collection"], w["doc_id"], w.get("if_version")) for w in out},
+                         {("snap", "latest", 9), ("feed", "extra", None), ("feed", "days", None), ("packs", "00", None)})
+        self.assertTrue(all(os.path.exists(w["file_path"]) for w in out))
 
     def test_follows_the_watchlist_and_portfolio(self):
         saved = {"dash/params": ({"custom": ["NASDAQ:AMD"], "pf": ["AMEX:SPY"]}, 1), "user/monitor": ({"tickers": ["NYSE:BA", "NASDAQ:AMD"]}, 1),
@@ -193,39 +219,39 @@ class PublishTest(unittest.TestCase):
 
 
 class NumbersTest(unittest.TestCase):
-    def test_light_row_equals_full_row(self):
+    def test_close_row_equals_full_row(self):
         for seed in range(20):
-            b = bars(seed=seed)
-            full = quote_row("X:Y", "Y", b, 1e6, .01)
-            old = quote_row("X:Y", "Y", {k: v[:-1] for k, v in b.items()}, 1e6, .01)
-            old["st"] = carry(b, len(b["c"]) - 1)
-            day = {"o": b["o"][-1], "h": b["h"][-1], "l": b["l"][-1], "v": b["v"][-1], "hi52": full["hi52"], "lo52": full["lo52"]}
-            got = light_row(old, b["d"], b["c"], day, b["d"][-1])
-            for k, v in full.items():
-                self.assertAlmostEqual(got[k], v, 3, k) if isinstance(v, float) else self.assertEqual(got[k], v, k)
+            for back in (1, 4):
+                b = bars(seed=seed)
+                n = len(b["c"]) - back
+                old = quote_row("X:Y", "Y", {k: v[:n] for k, v in b.items()}, 1e6, .01)
+                old["st"] = carry(b, n)
+                full = quote_row("X:Y", "Y", b, 1e6, .01)
+                since = {d: row for d, *row in zip(*(b[k] for k in "dohlcv"))}
+                got = close_row(old, b["d"], b["c"], since, None, (full["hi52"], full["lo52"]))
+                for k, v in full.items():
+                    self.assertAlmostEqual(got[k], v, 3, k) if isinstance(v, float) else self.assertEqual(got[k], v, k)
+                self.assertEqual(got["st"]["d"], b["d"][-1])
+                self.assertEqual(close_row(old, b["d"], b["c"], since, b["d"][-2])["st"]["d"], b["d"][-2] if back > 1 else b["d"][n - 1])
 
-    def test_light_row_gives_up_when_a_session_is_missing(self):
+    def test_close_row_gives_up_when_a_session_is_missing_or_split(self):
         b = bars()
         old = {**quote_row("X:Y", "Y", b), "st": carry(b, len(b["c"]) - 3)}
-        self.assertIsNone(light_row(old, b["d"], b["c"], {}, b["d"][-1]))
+        since = {d: row for d, *row in zip(*(b[k] for k in "dohlcv"))}
+        self.assertIsNone(close_row(old, b["d"], b["c"], {b["d"][-1]: since[b["d"][-1]]}))
+        self.assertIsNone(close_row(old, b["d"], [x / 2 for x in b["c"]], since))
+        self.assertIsNotNone(close_row(old, b["d"], b["c"], since))
 
-    def test_prices_carry_the_market_clock_not_the_build_time(self):
-        at, built = (datetime(2026, 12, 22, h, m, tzinfo=timezone.utc) for h, m in ((15, 4), (15, 40)))
-        self.assertEqual(rf.price_time(at.timestamp(), built), at.isoformat())
-        close, evening = (datetime(2026, 12, 22, h, 5, tzinfo=timezone.utc) for h in (21, 22))
-        self.assertEqual(rf.price_time(close.timestamp(), evening), evening.isoformat())
-        self.assertIsNone(rf.price_time(None, built))
+    def test_only_finished_sessions_count(self):
+        at = lambda *x: rf.last_finished(datetime(2026, 12, *x, tzinfo=timezone.utc))  # noqa: E731
+        self.assertEqual((at(22, 18, 0), at(22, 21, 5), at(22, 22, 37), at(23, 3, 0)), ("2026-12-21", "2026-12-21", "2026-12-22", "2026-12-22"))
 
     def test_breadth_uses_trading_days_only(self):
         """Weekend dates (from something that trades every day) once turned the whole series into zeros."""
         cal = bars(300)["d"]
-        ts = [int(datetime.fromisoformat(d + "T15:00:00").replace(tzinfo=timezone.utc).timestamp()) for d in cal]
         up = [100 + i for i in range(300)]
-        spark = lambda names: json.dumps({"spark": {"result": [{"symbol": n, "response": [{"meta": {}, "timestamp": ts, "indicators": {  # noqa: E731
-            "quote": [{"close": up if n != "D" else up[::-1]}]}}]} for n in names]}})
-        f = mock.Mock()
-        f.json = lambda path, **q: json.loads(spark(q["symbols"].split(",")))
-        out, _ = rf.breadth(f, ["A", "B", "C", "D"], cal)
+        got = {n: ({}, dict(zip(cal, up if n != "D" else up[::-1]))) for n in "ABCD"}
+        out = rf.breadth(got, ["A", "B", "C", "D"], cal)
         self.assertEqual((out["n"], out["s5fi"][-1], out["s5th"][-1], out["add"][-1]), (4, [cal[-1], 75.0], [cal[-1], 75.0], [cal[-1], 2]))
         self.assertTrue(all(date.fromisoformat(d).weekday() < 5 for d, _ in out["s5fi"]))
 

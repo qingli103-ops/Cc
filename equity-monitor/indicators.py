@@ -63,37 +63,53 @@ def pct(a, b):
 
 
 def carry(b, n):
-    """What a later light run needs from the first n bars: smoothed values that depend on past highs and lows."""
+    """What later runs need from the first n bars: smoothed values that depend on past highs and lows, and ten volumes."""
     x = {k: v[:n] for k, v in b.items()}
-    tr, v = true_ranges(x), [k or 0 for k in x["v"][-10:]]
-    return {"d": x["d"][-1], "c": x["c"][-1], "atr": rma(tr, 14), "a10": rma(tr, 10), "e200": ema(x["c"], 200), "v10": sum(v) / len(v)}
+    tr = true_ranges(x)
+    return {"d": x["d"][-1], "c": x["c"][-1], "atr": rma(tr, 14), "a10": rma(tr, 10), "e200": ema(x["c"], 200), "v": [k or 0 for k in x["v"][-10:]]}
 
 
-def light_row(old, days, c, day, today):
-    """The row for today from closes alone, plus the day's high, low and volume and the state kept at the last full run.
+def close_row(old, days, c, bars, whole=None, year=None):
+    """The row for the last date of days from two years of closes, the state kept earlier, and the bars since.
 
-    None when a session is missing in between: that needs the full bars again.
+    bars: {date: (open, high, low, close, volume)}; open and volume may be None. The state moves on through the date
+    whole (all of them by default). year: the 52-week high and low, when the source gives them. None when a session
+    since the state was kept has no bar: that needs full history.
     """
-    st = old.get("st") or {}
-    if days[-1] != today or len(c) < 210 or st.get("d") != days[-2]:
+    st = dict(old.get("st") or {})
+    if st.get("d") not in days or len(c) < 210:
         return None
-    b = {"d": days, "c": c, "o": c, "h": c, "l": c, "v": [0] * len(c)}
-    row = quote_row(old["symbol"], old["name"], b)
-    h, l, pc = day["h"], day["l"], c[-2]
-    tr = max(h - l, abs(h - pc), abs(l - pc))
-    a10 = None if st.get("a10") is None else (st["a10"] * 9 + tr) / 10
+    new = days[days.index(st["d"]) + 1:]
+    if not new or any(d not in bars or None in bars[d][1:4] for d in new) or abs(c[days.index(st["d"])] / st["c"] - 1) > .01:
+        return None
+    vols = list(st.get("v") or [st.get("v10") or 0] * 10)
+    keep, ath, atl = st, old.get("ath"), old.get("atl")
+    for d in new:
+        o, h, l, last, v = bars[d]
+        h, l = max(h, last), min(l, last)
+        pc, avg = st["c"], sum(vols) / len(vols) if vols else 0
+        tr = max(h - l, abs(h - pc), abs(l - pc))
+        step = lambda k, n: None if st.get(k) is None else (st[k] * (n - 1) + tr) / n  # noqa: E731
+        st = {"d": d, "c": last, "atr": step("atr", 14), "a10": step("a10", 10),
+              "e200": None if st.get("e200") is None else last * 2 / 201 + st["e200"] * 199 / 201}
+        ath, atl = max(ath, h) if ath else None, min(atl, l) if atl else None
+        rvol = v / avg if v and avg else None
+        vols = (vols + [v or avg])[-10:]
+        st["v"] = vols
+        if whole is None or d <= whole:
+            keep = st
+    row = quote_row(old["symbol"], old["name"], {"d": days, "c": c, "o": c, "h": c, "l": c, "v": [0] * len(c)})
+    hi52, lo52 = year or (old["hi52"], old["lo52"])
     row.update(
-        volume=day["v"], rvol=rnd(day["v"] / st["v10"], 2) if st.get("v10") and day["v"] else None,
-        ath=rnd(max(old["ath"], h), 4) if old.get("ath") else None, atl=rnd(min(old["atl"], l), 4) if old.get("atl") else None,
-        hi52=rnd(max(day["hi52"], h), 4), lo52=rnd(min(day["lo52"], l), 4),
-        atr=None if st.get("atr") is None else rnd((st["atr"] * 13 + tr) / 14, 4),
-        ema200=None if st.get("e200") is None else rnd(c[-1] * 2 / 201 + st["e200"] * 199 / 201, 4),
-        kc_up=None if a10 is None else rnd(row["ema20"] + 2 * a10, 4), kc_lo=None if a10 is None else rnd(row["ema20"] - 2 * a10, 4),
-        gap=rnd(pct(day.get("o"), pc), 2), vwap=rnd(day.get("vwap"), 4), day_o=rnd(day.get("o"), 4), day_h=rnd(h, 4), day_l=rnd(l, 4), st=st)
+        volume=v or 0, rvol=rnd(rvol, 2), ath=rnd(ath, 4), atl=rnd(atl, 4),
+        hi52=rnd(max(hi52, *(max(bars[d][1], bars[d][3]) for d in new)), 4), lo52=rnd(min(lo52, *(min(bars[d][2], bars[d][3]) for d in new)), 4),
+        atr=rnd(st["atr"], 4), ema200=rnd(st["e200"], 4),
+        kc_up=None if st["a10"] is None else rnd(row["ema20"] + 2 * st["a10"], 4), kc_lo=None if st["a10"] is None else rnd(row["ema20"] - 2 * st["a10"], 4),
+        gap=rnd(pct(o, pc), 2), day_o=rnd(o, 4), day_h=rnd(h, 4), day_l=rnd(l, 4), st=keep)
     return row
 
 
-def quote_row(symbol, name, b, ath=None, atl=None, vwap=None):
+def quote_row(symbol, name, b, ath=None, atl=None):
     """One row of quote and technical columns for the last bar of b."""
     c, h, l, v = b["c"], b["h"], b["l"], b["v"]
     last, d = c[-1], b["d"][-1]
@@ -120,7 +136,7 @@ def quote_row(symbol, name, b, ath=None, atl=None, vwap=None):
         "bb_lo": rnd(mid - 2 * sd, 4) if mid is not None else None,
         "kc_up": rnd(e20 + 2 * a10, 4) if e20 is not None and a10 is not None else None,
         "kc_lo": rnd(e20 - 2 * a10, 4) if e20 is not None and a10 is not None else None,
-        "gap": rnd(pct(b["o"][-1], prev), 2), "vwap": rnd(vwap, 4), "pre": None, "post": None,
+        "gap": rnd(pct(b["o"][-1], prev), 2), "pre": None, "post": None,
         "feed": "saved", "day_o": rnd(b["o"][-1], 4), "day_h": rnd(h[-1], 4), "day_l": rnd(l[-1], 4),
     }
     # Trading sessions back; for something that trades every day, the same span in calendar days.
