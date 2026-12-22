@@ -20,6 +20,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import sys
 import time
 import urllib.error
@@ -261,19 +262,45 @@ def load(folder, name):
         return {}
 
 
+def read_saved(specs):
+    """{"snap/latest": (document, version)} from the page's collections, each saved to a file: snap=/path feed=/path."""
+    out = {}
+    for spec in specs:
+        name, _, path = spec.partition("=")
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("{"):
+                    j = json.loads(line)
+                    if "id" in j and "data" in j:
+                        out[name + "/" + j["id"]] = (j["data"], j.get("version"))
+    return out
+
+
+def listed(saved):
+    """Tickers on the page's watchlist and in its portfolio."""
+    p = saved.get("dash/params", ({}, 0))[0]
+    found = [s for k in ("custom", "pf") for s in (p.get(k) or [])]
+    found += [x for x in saved.get("user/monitor", ({}, 0))[0].get("tickers") or []]
+    found += [h.get("sym") for h in saved.get("user/portfolio", ({}, 0))[0].get("holdings") or []]
+    return [s for s in dict.fromkeys(found) if isinstance(s, str) and re.fullmatch(r"[A-Z_]+:[A-Z0-9.!]+", s)]
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", required=True)
     ap.add_argument("--prev", default="")
+    ap.add_argument("--saved", nargs="*", default=[], help="in place of --prev: the page's collections as saved files, snap=PATH feed=PATH dash=PATH")
     ap.add_argument("--mode", choices=["quick", "full"], default="quick")
     ap.add_argument("--symbols", default="", help="your watchlist and holdings, EXCHANGE:TICKER, comma-separated")
     ap.add_argument("--minutes", type=float, default=15, help="stop asking after this long and keep last good values")
     ap.add_argument("--pause", type=float, default=0.5)
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
-    prev, prevx = load(a.prev, "snap__latest.json"), load(a.prev, "feed__extra.json")
+    saved = read_saved(a.saved)
+    was_saved = lambda path: saved[path][0] if path in saved else load(a.prev, path.replace("/", "__") + ".json")  # noqa: E731
+    prev, prevx = was_saved("snap/latest"), was_saved("feed/extra")
     if not prev.get("quotes"):
-        sys.exit("--prev needs snap__latest.json: it lists which symbols the page shows")
+        sys.exit("needs the page's snap/latest document: it lists which symbols the page shows")
     feed = Feed(os.path.join(a.out, "cache"), a.pause, a.minutes, 3600 if a.mode == "full" else 600)
     made = datetime.now(timezone.utc).replace(microsecond=0)
     docs, kept = {}, []
@@ -281,7 +308,7 @@ def main():
     old = {r["symbol"]: r for k in ("quotes", "custom", "pf_quotes", "sectors") for r in prev.get(k) or []}
     groups = {k: [r["symbol"] for r in prev[k]] for k in ("quotes", "sectors")}
     mine = [s for s in dict.fromkeys([r["symbol"] for k in ("custom", "pf_quotes") for r in prev.get(k) or []]
-                                     + [s.strip().upper() for s in a.symbols.split(",") if ":" in s])]
+                                     + listed(saved) + [s.strip().upper() for s in a.symbols.split(",") if ":" in s])]
     core = list(dict.fromkeys(groups["quotes"] + mine + groups["sectors"]))
     bars, rows, places, five = {}, {}, {}, {}
     extra, cal = {}, []
@@ -347,7 +374,9 @@ def main():
                 by[key_of(s)] = got[:8]
     extra["news"] = by
     if a.mode == "full":
-        for k in prev.get("bars_tickers") or []:
+        rest = prev.get("bars_tickers") or []
+        turn = made.toordinal() * 60 % max(1, len(rest))  # start elsewhere each day, so a run cut short skips different tickers
+        for k in rest[turn:] + rest[:turn]:
             if any(key_of(s) == k for s in core):
                 continue
             res = chart(feed, k.replace(".", "-"), "2y", "1d")
@@ -372,7 +401,11 @@ def main():
         rows[s]["st"] = carry(b, len(b["c"]) - (0 if whole else 1))
         docs["snapbars/" + key_of(s)] = pack_daily(b, source_symbol(s))
     pick = lambda syms: [rows.get(s) or old[s] for s in syms if s in rows or s in old]  # noqa: E731
-    kept += [s for s in core if s not in rows and source_symbol(s)]
+    missed = [s for s in core if s not in rows and source_symbol(s)]
+    kept += missed
+    market_day = priced and datetime.fromtimestamp(priced, NY).date() == made.astimezone(NY).date()
+    hold = ("the source did not answer for the S&P 500" if not priced else "the US market has not traded today" if not market_day
+            else f"only {len(core) - len(missed)} of {len(core)} symbols were refreshed" if len(missed) > 0.1 * len(core) else "")
 
     index = {}
     for name, s in (("spx_daily", "SP:SPX"), ("ndx_daily", "NASDAQ:NDX"), ("rut_daily", "TVC:RUT")):
@@ -411,7 +444,7 @@ def main():
     today = {k: s[-1] for k, s in five.items() if s}
     if today:
         latest = max(s["d"] for s in today.values())
-        before = load(a.prev, "feed__today.json").get("b") or {}
+        before = was_saved("feed/today").get("b") or {}
         today = {**{k: s for k, s in before.items() if s.get("d") == latest}, **today}
     if today:
         docs["feed/today"] = {"made": stamp, "b": today}
@@ -435,8 +468,8 @@ def main():
         batches[-1].append({"path": path, "file": name, "bytes": n})
         size += n
     with open(os.path.join(a.out, "manifest.json"), "w", encoding="utf-8") as f:
-        json.dump({"made": stamp, "asof": asof, "batches": batches}, f, indent=1)
-    print(json.dumps({"asof": asof, "made": stamp, "rows": len(rows), "of": len(core), "breadth_names": br.get("n"), "docs": len(docs),
+        json.dump({"made": stamp, "asof": asof, "hold": hold, "batches": batches}, f, indent=1)
+    print(json.dumps({"publish": not hold, "hold": hold, "asof": asof, "made": stamp, "rows": len(rows), "of": len(core), "breadth_names": br.get("n"), "docs": len(docs),
                       "batches": len(batches), "kept_last_good": kept, "requests": feed.stats}, indent=1))
 
 

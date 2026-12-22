@@ -13,6 +13,7 @@ from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import refresh_feed as rf  # noqa: E402
+import upload_list  # noqa: E402
 from indicators import carry, light_row, quote_row  # noqa: E402
 
 
@@ -124,6 +125,55 @@ class FeedTest(unittest.TestCase):
         kept = load(o, "feed__today.json")["b"]
         self.assertEqual(sorted(kept), ["NVDA", "SPY"])
         self.assertEqual(kept["NVDA"], old_bars)
+
+
+class PublishTest(unittest.TestCase):
+    """What an unattended run may upload."""
+
+    def run_quick(self, market_time, answers=True):
+        b = bars()
+        full = {**quote_row("SP:SPX", "S&P 500", b, 200, 1), "st": carry(b, len(b["c"]) - 1)}
+        d = tempfile.mkdtemp()
+        with open(os.path.join(d, "snap"), "w", encoding="utf-8") as h:
+            h.write(json.dumps({"notice": "x", "id": "latest", "version": 7, "data": {"quotes": [full], "sectors": []}}) + "\n")
+        with open(os.path.join(d, "feed"), "w", encoding="utf-8") as h:
+            h.write(json.dumps({"id": "extra", "version": 3, "data": {"market": [{"id": "n"}]}}) + "\n")
+        at = [int(datetime.fromisoformat(x + "T15:00:00").replace(tzinfo=timezone.utc).timestamp()) for x in b["d"]]
+        meta = {"exchangeTimezoneName": "America/New_York", "regularMarketTime": market_time, "regularMarketDayHigh": 1,
+                "regularMarketDayLow": 1, "regularMarketVolume": 5, "fiftyTwoWeekHigh": 9, "fiftyTwoWeekLow": 1}
+        at[-1] = market_time
+        spark = {"spark": {"result": [{"symbol": "^GSPC", "response": [{"meta": meta, "timestamp": at, "indicators": {"quote": [{"close": b["c"]}]}}]}]}}
+
+        def answer(req, **k):
+            if answers and "/spark" in req.full_url and "GSPC" in req.full_url:
+                return Reply(json.dumps(spark).encode())
+            raise urllib.error.HTTPError(req.full_url, 404, "none", {}, None)
+        saved = ["snap=" + os.path.join(d, "snap"), "feed=" + os.path.join(d, "feed")]
+        with mock.patch.object(rf.urllib.request, "urlopen", side_effect=answer), mock.patch("builtins.print"), \
+                mock.patch.object(sys, "argv", ["x", "--out", d, "--pause", "0", "--saved", *saved]):
+            rf.main()
+        said = []
+        try:
+            with mock.patch.object(sys, "argv", ["x", "--out", d, "--saved", *saved]), mock.patch("builtins.print", side_effect=said.append):
+                upload_list.main()
+        except SystemExit as e:
+            said.append(str(e))
+        return d, said
+
+    def test_lists_each_write_with_the_version_it_replaces(self):
+        d, said = self.run_quick(int(time.time()))
+        self.assertEqual(said[0], "BATCH 1 OF 1")
+        self.assertEqual({w["path"]: w.get("ifVersion") for w in json.loads(said[1])}, {"snap/latest": 7, "feed/extra": 3})
+        self.assertTrue(all(os.path.isabs(w["file_path"]) and os.path.exists(w["file_path"]) for w in json.loads(said[1])))
+
+    def test_uploads_nothing_on_a_holiday_or_when_the_source_is_silent(self):
+        self.assertIn("DO NOT UPLOAD: the US market has not traded today", self.run_quick(int(time.time()) - 3 * 86400)[1])
+        self.assertIn("DO NOT UPLOAD: the source did not answer for the S&P 500", self.run_quick(0, answers=False)[1])
+
+    def test_follows_the_watchlist_and_portfolio(self):
+        saved = {"dash/params": ({"custom": ["NASDAQ:AMD"], "pf": ["AMEX:SPY"]}, 1), "user/monitor": ({"tickers": ["NYSE:BA", "NASDAQ:AMD"]}, 1),
+                 "user/portfolio": ({"holdings": [{"sym": "NYSE:GE", "shares": 1}, {"sym": "bad one"}]}, 1)}
+        self.assertEqual(rf.listed(saved), ["NASDAQ:AMD", "AMEX:SPY", "NYSE:BA", "NYSE:GE"])
 
 
 class NumbersTest(unittest.TestCase):
