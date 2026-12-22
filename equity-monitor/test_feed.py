@@ -177,6 +177,10 @@ class PublishTest(unittest.TestCase):
                 mock.patch("builtins.print", side_effect=said.append):
             upload_list.main()
         self.assertEqual({w["path"]: w["ifVersion"] for w in json.loads(said[1])}, {"snap/latest": 9, "feed/extra": 4})
+        with mock.patch.object(sys, "argv", ["x", "--out", d, "--writes", "--versions", "snap/latest=9", "feed/extra=4"]), \
+                mock.patch("builtins.print", side_effect=said.append):
+            upload_list.main()
+        self.assertEqual({(w["collection"], w["doc_id"], w["if_version"]) for w in json.loads(said[3])}, {("snap", "latest", 9), ("feed", "extra", 4)})
 
     def test_uploads_nothing_on_a_holiday_or_when_the_source_is_silent(self):
         self.assertIn("DO NOT UPLOAD: the US market has not traded today", self.run_quick(int(time.time()) - 3 * 86400)[1])
