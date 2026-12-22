@@ -342,6 +342,8 @@ def read_saved(specs):
                     with open(os.path.join(path, f), encoding="utf-8") as h:
                         out[name + "/" + f[:-5]] = (json.load(h), None)
             continue
+        if not os.path.exists(path):  # history that is not at hand is asked for again; without feed/core the run says so
+            continue
         with open(path, encoding="utf-8") as f:
             for line in f:
                 if line.startswith("{"):

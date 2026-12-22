@@ -201,6 +201,15 @@ class NightTest(unittest.TestCase):
             for c in "ohl":
                 self.assertEqual(p[c], [float(f"{x:.6g}") for x in b[c][:n]][-len(p[c]):], (k, c))
 
+    def test_history_that_is_not_at_hand_is_asked_for_again(self):
+        self.night(self.days[-3])
+        packs = {k: self.saved.pop(k) for k in list(self.saved) if k.startswith("packs/")}
+        self.assertEqual(rf.read_saved(["packs=/no/such/folder"]), {})
+        _, man, src = self.night(self.days[-2])
+        self.assertTrue([u for u in src.asked if "range=2y" in u and "/chart/AAA" in u])
+        self.assertEqual((man["hold"], sorted(k for k in self.saved if k.startswith("packs/"))), ("", sorted(packs)))
+        self.assertEqual(self.chart_rows("AAA")[-1][0], self.days[-2])
+
     def test_a_day_the_source_drops_moves_no_return(self):
         self.saved["feed/smart"] = {"rows": [{"tier": 1, "n": 1, "t": "BBB", "name": "B", "sector": "x", "cap": 1, "in": "Dow"}]}
         self.night(self.days[-3])
