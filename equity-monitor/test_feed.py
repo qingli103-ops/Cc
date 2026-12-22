@@ -82,7 +82,7 @@ class Source:
     """A stand-in for the price source: daily bars per ticker, answered the way the real one does."""
 
     def __init__(self, bars, until, meta=None):
-        self.bars, self.until, self.meta, self.asked = bars, until, meta or {}, []
+        self.bars, self.until, self.meta, self.asked, self.drops = bars, until, meta or {}, [], {}
 
     def ts(self, d):
         return int(datetime.fromisoformat(d + "T20:00:00").replace(tzinfo=timezone.utc).timestamp())
@@ -104,8 +104,8 @@ class Source:
         self.asked.append(req.full_url)
         if u.path.endswith("/spark"):
             names = [n for n in q["symbols"].split(",") if n in self.bars]
-            return Reply(json.dumps({"spark": {"result": [{"symbol": n, "response": [{"meta": self.about(n), "timestamp": [self.ts(d) for d in self.cut(n)["d"]],
-                         "indicators": {"quote": [{"close": self.cut(n)["c"]}]}}]} for n in names]}}).encode())
+            return Reply(json.dumps({"spark": {"result": [{"symbol": n, "response": [{"meta": self.about(n), "timestamp": [self.ts(d) for d in self.cut(n)["d"] if d not in self.drops.get(n, ())],
+                         "indicators": {"quote": [{"close": [c for d, c in zip(*(self.cut(n)[k] for k in "dc")) if d not in self.drops.get(n, ())]}]}}]} for n in names]}}).encode())
         name = urllib.parse.unquote(u.path.rsplit("/", 1)[-1])
         if "/chart/" not in u.path or name not in self.bars:
             raise urllib.error.HTTPError(req.full_url, 404, "none", {}, None)
@@ -173,15 +173,91 @@ class NightTest(unittest.TestCase):
         """Tickers off the page's own lists get their open a few nights later."""
         real = rf.ranges_of
         with mock.patch.object(rf, "PACK", 1):
-            self.night(self.days[-3], listed=["NYSE:DDD"])
+            for day in self.days[-4:-2]:  # two history documents a night, so the third ticker waits for the second
+                self.night(day, listed=["NYSE:DDD"])
             self.saved["feed/core"]["custom"] = []
             with mock.patch.object(rf, "ranges_of", side_effect=lambda f, names, into: real(f, [n for n in names if n != "DDD"], into)):
                 self.night(self.days[-2])
             t, b = self.saved["feed/days"]["t"]["DDD"], self.bars["DDD"]
             self.assertEqual([t[k][-1] for k in "ohlc"], [None] + [float(f"{b[k][-2]:.6g}") for k in "hlc"])
-            self.night(self.days[-1])
+            self.assertEqual(t["b"], self.days[-3])  # its history waits for the open
+            with mock.patch.object(rf, "grown", side_effect=lambda b, t, *a: (b, {"b": t["b"], "bc": t["bc"]})):
+                self.night(self.days[-1])
         t = self.saved["feed/days"]["t"]["DDD"]
         self.assertEqual([t[k] for k in "ohlc"], [[float(f"{x:.6g}") for x in b[k][-2:]] for k in "ohlc"])
+
+    def test_history_takes_in_the_days_since_without_asking_again(self):
+        with mock.patch.object(rf, "PACK", 2):
+            self.night(self.days[-9], listed=["NYSE:CCC", "NYSE:DDD"])
+            for day in self.days[-8:]:
+                _, man, src = self.night(day)
+                self.assertEqual([u for u in src.asked if "range=2y" in u and "/chart/" in u], [])
+        for k in ("AAA", "CCC", "DDD"):
+            t, b = self.saved["feed/days"]["t"][k], self.bars[k]
+            self.assertGreaterEqual(t["b"], self.days[-2], k)
+            self.assertEqual(self.chart_rows(k), [(d, float(f"{c:.6g}")) for d, c in zip(b["d"], b["c"])][-len(self.chart_rows(k)):])
+            p = self.saved["packs/" + t["p"]]["t"][k]
+            n = b["d"].index(t["b"]) + 1
+            for c in "ohl":
+                self.assertEqual(p[c], [float(f"{x:.6g}") for x in b[c][:n]][-len(p[c]):], (k, c))
+
+    def test_a_day_the_source_drops_moves_no_return(self):
+        self.saved["feed/smart"] = {"rows": [{"tier": 1, "n": 1, "t": "BBB", "name": "B", "sector": "x", "cap": 1, "in": "Dow"}]}
+        self.night(self.days[-3])
+        for day in self.days[-2:]:
+            src = Source(self.bars, day)
+            src.drops = {"AAA": [self.days[-30], self.days[-90]], "BBB": [self.days[-10], self.days[-2]]}
+            self.assertEqual(self.night(day, src)[1]["hold"], "")
+        for got, k in ((self.saved["feed/core"]["quotes"][1], "AAA"), (self.saved["feed/smart"]["rows"][0], "BBB")):
+            want = quote_row("NASDAQ:" + k, k, self.bars[k], 9e9, 1)
+            for c in ("close", "perf_w", "perf_1m", "perf_3m", "perf_y", "ema20", "ema50", "ema200", "rsi"):
+                self.assertAlmostEqual(got[c], want[c], 2, (k, c))
+        self.assertEqual(rf.mended({"2026-01-05": 1, "2026-01-07": 3}, ["2026-01-05", "2026-01-06", "2026-01-07", "2026-01-08"], dict), {"2026-01-05": 1, "2026-01-06": 1, "2026-01-07": 3})
+
+    def test_a_history_that_starts_late_is_filled_in(self):
+        with mock.patch.object(rf, "PACK", 1):
+            for day in self.days[-9:-6]:
+                self.night(day, listed=["NYSE:CCC"])
+            for p in ("00", "01"):
+                for b in self.saved["packs/" + p]["t"].values():
+                    b.update({k: b[k][200:] for k in "dohlcv"}, start=self.days[200], d=[n - b["d"][200] for n in b["d"][200:]])
+            asked = [sum("range=2y" in u and "/chart/" in u for u in self.night(day)[2].asked) for day in self.days[-6:]]
+        self.assertEqual((sum(asked), max(asked)), (2, 1))
+        for k in ("AAA", "CCC"):
+            b = self.bars[k]
+            self.assertEqual(self.chart_rows(k), [(d, float(f"{c:.6g}")) for d, c in zip(b["d"], b["c"])], k)
+
+    def test_history_left_behind_for_weeks_is_asked_for_again(self):
+        self.night(self.days[-40])
+        _, _, src = self.night(self.days[-1])
+        self.assertTrue([u for u in src.asked if "range=2y" in u and "/chart/AAA" in u])
+        self.assertEqual([d for d, _ in self.chart_rows("AAA")], self.days[-len(self.chart_rows("AAA")):])
+
+    def test_a_skipped_history_document_never_lends_its_number_to_another(self):
+        with mock.patch.object(rf, "PACK", 1):
+            for day in self.days[-3:]:
+                self.night(day, listed=["NYSE:CCC", "NYSE:DDD"])
+        t = self.saved["feed/days"]["t"]
+        self.assertEqual((len(t), len({x["p"] for x in t.values()})), (4, 4))
+
+    def test_the_smart_list_gets_prices_and_charts_and_keeps_what_was_listed(self):
+        rows = [{"tier": 1, "n": 1, "t": "AAA", "name": "A co", "sector": "Energy", "cap": 12.5, "in": "Dow"}, {"tier": 2, "n": 1, "t": "BBB", "name": "B co", "sector": "Energy", "cap": None, "in": "SOX"},
+                {"tier": 4, "n": 1, "t": "GONE", "name": "Gone co", "sector": "Energy", "cap": 1, "in": "S&P", "close": 7}]
+        self.saved["feed/smart"] = {"listed": "2026-12-22", "note": "kept", "rows": rows}
+        self.night(self.days[-2])
+        self.night(self.days[-1])
+        got = self.saved["feed/smart"]
+        self.assertEqual((got["note"], got["listed"], got["asof"]), ("kept", "2026-12-22", self.days[-1]))
+        self.assertEqual([{k: r[k] for k in rows[0]} for r in got["rows"]], [{k: r[k] for k in rows[0]} for r in rows])
+        b = self.bars["BBB"]
+        full = quote_row("NASDAQ:BBB", "B co", b)
+        self.assertEqual({k: got["rows"][1][k] for k in ("sym", "date", "close", "chg", "perf_1m", "ema50", "ema200", "rsi", "hi52", "lo52")},
+                         {**{k: full[k] for k in ("date", "close", "perf_1m", "ema50", "ema200", "rsi", "hi52", "lo52")}, "sym": "NASDAQ:BBB", "chg": full["change"]})
+        core = self.saved["feed/core"]["quotes"][1]
+        self.assertEqual((got["rows"][0]["ema200"], got["rows"][0]["hi52"]), (core["ema200"], core["hi52"]))
+        self.assertEqual(got["rows"][2], rows[2])
+        self.assertEqual(self.chart_rows("BBB")[-1][0], self.days[-1])
+        self.assertNotIn("GONE", self.saved["feed/days"]["t"])
 
     def test_a_split_and_a_new_ticker_get_fresh_history_the_same_night(self):
         self.night(self.days[-3])
@@ -217,10 +293,19 @@ class NightTest(unittest.TestCase):
         said = []
         with mock.patch.object(sys, "argv", ["x", "--out", d, "--versions", "feed/core=9"]), mock.patch("builtins.print", side_effect=said.append):
             upload_list.main()
-        out = json.loads(said[0])
-        self.assertEqual({(w["collection"], w["doc_id"], w.get("if_version")) for w in out},
-                         {("feed", "core", 9), ("feed", "extra", None), ("feed", "days", None), ("packs", "00", None)})
-        self.assertTrue(all(os.path.exists(w["file_path"]) for w in out))
+        first, last = map(json.loads, said)
+        self.assertEqual([(w["collection"], w["doc_id"], w.get("if_version")) for w in first], [("feed", "core", 9), ("feed", "extra", None)])
+        self.assertEqual([(w["collection"], w["doc_id"], w.get("if_version")) for w in last], [("feed", "days", None), ("packs", "00", None)])
+        self.assertTrue(all(os.path.exists(w["file_path"]) for w in first + last))
+
+    def test_a_lost_second_upload_is_made_up_the_next_time(self):
+        self.night(self.days[-3])
+        self.night(self.days[-2])
+        kept = {k: v for k, v in self.saved.items() if k.startswith("packs/") or k == "feed/days"}
+        self.night(self.days[-1])
+        self.saved.update(kept)
+        self.assertEqual(self.night(self.days[-1])[1]["hold"], "")
+        self.assertEqual(self.chart_rows("AAA")[-1][0], self.days[-1])
 
     def test_follows_the_watchlist_and_portfolio(self):
         saved = {"dash/params": ({"custom": ["NASDAQ:AMD"], "pf": ["AMEX:SPY"]}, 1), "user/monitor": ({"tickers": ["NYSE:BA", "NASDAQ:AMD"]}, 1),
