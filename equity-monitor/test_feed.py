@@ -1,0 +1,134 @@
+"""Offline checks: python3 equity-monitor/test_feed.py"""
+import io
+import json
+import os
+import random
+import sys
+import tempfile
+import time
+import unittest
+import urllib.error
+from datetime import date, datetime, timedelta, timezone
+from unittest import mock
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import refresh_feed as rf  # noqa: E402
+from indicators import carry, light_row, quote_row  # noqa: E402
+
+
+def bars(n=300, seed=1, daily=False):
+    rnd, d, c, out = random.Random(seed), date(2025, 1, 1), 100.0, {k: [] for k in "dohlcv"}
+    while len(out["d"]) < n:
+        if daily or d.weekday() < 5:
+            o = c * (1 + rnd.uniform(-.01, .01))
+            c = o * (1 + rnd.uniform(-.02, .02))
+            for k, x in zip("dohlcv", (d.isoformat(), o, max(o, c) * 1.005, min(o, c) * .995, c, rnd.randint(1000, 9000))):
+                out[k].append(x)
+        d += timedelta(days=1)
+    return out
+
+
+def save(folder, name, data):
+    with open(os.path.join(folder, name), "w", encoding="utf-8") as h:
+        json.dump(data, h)
+
+
+def load(folder, name):
+    with open(os.path.join(folder, name), encoding="utf-8") as h:
+        return json.load(h)
+
+
+class Reply(io.BytesIO):
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        pass
+
+
+def refused(url="https://example.com/u"):
+    return urllib.error.HTTPError(url, 429, "Too Many Requests", {}, None)
+
+
+class FeedTest(unittest.TestCase):
+    def feed(self, **k):
+        return rf.Feed(tempfile.mkdtemp(), 0, k.get("minutes", 1), 600)
+
+    def test_waits_longer_after_each_refusal_then_recovers(self):
+        f, naps = self.feed(), []
+        clock = [1000.0]
+        with mock.patch.object(rf.time, "time", lambda: clock[0]), \
+                mock.patch.object(rf.time, "sleep", lambda s: (naps.append(round(s, 1)), clock.__setitem__(0, clock[0] + s))), \
+                mock.patch.object(rf.urllib.request, "urlopen", side_effect=[refused(), refused(), refused(), Reply(b"ok")]):
+            f.stop_at = clock[0] + 600
+            self.assertEqual(f.get("https://example.com/u"), "ok")
+        self.assertEqual([n for n in naps if n], [4.0, 6.8, 11.6])
+        self.assertEqual((f.stats["limited"], f.wait), (3, 4.0))
+
+    def test_stops_when_time_is_up_and_reuses_what_it_has(self):
+        f = self.feed()
+        with mock.patch.object(rf.urllib.request, "urlopen", return_value=Reply(b"kept")):
+            f.get("https://example.com/a")
+        f.stop_at = time.time() - 1
+        self.assertEqual(f.get("https://example.com/a"), "kept")
+        with mock.patch.object(rf.urllib.request, "urlopen", side_effect=AssertionError("sent a request after the deadline")):
+            self.assertIsNone(f.get("https://example.com/b"))
+        self.assertEqual(f.stats["skipped"], 1)
+
+    def test_a_refused_run_keeps_every_last_good_value(self):
+        b = bars()
+        row = quote_row("NASDAQ:NVDA", "NVIDIA", b, 200, 1)
+        prev = {"asof": "2026-01-02", "quotes": [row], "sectors": [], "custom": [], "pf_quotes": [], "events": [{"id": "e"}],
+                "spx_daily": [{"date": "2026-01-02", "o": 1, "h": 1, "l": 1, "c": 1, "v": 1}]}
+        breadth = {"n": 503, "s5fi": [["2026-01-02", 55.0]], "s5th": [], "add": []}
+        p, o = tempfile.mkdtemp(), tempfile.mkdtemp()
+        save(p, "snap__latest.json", prev)
+        save(p, "feed__extra.json", {"breadth": breadth, "market": [{"id": "n"}], "news": {"NVDA": [{"id": "m"}]}})
+        with mock.patch.object(rf.urllib.request, "urlopen", side_effect=lambda *a, **k: (_ for _ in ()).throw(refused())), \
+                mock.patch.object(sys, "argv", ["x", "--prev", p, "--out", o, "--minutes", "0.01", "--pause", "0"]), mock.patch("builtins.print"):
+            rf.main()
+        s, x = load(o, "snap__latest.json"), load(o, "feed__extra.json")
+        self.assertEqual((s["quotes"][0]["close"], s["asof"], s["events"]), (row["close"], "2026-01-02", [{"id": "e"}]))
+        self.assertEqual((x["breadth"], x["market"], x["news"]), (breadth, [{"id": "n"}], {"NVDA": [{"id": "m"}]}))
+
+
+class NumbersTest(unittest.TestCase):
+    def test_light_row_equals_full_row(self):
+        for seed in range(20):
+            b = bars(seed=seed)
+            full = quote_row("X:Y", "Y", b, 1e6, .01)
+            old = quote_row("X:Y", "Y", {k: v[:-1] for k, v in b.items()}, 1e6, .01)
+            old["st"] = carry(b, len(b["c"]) - 1)
+            day = {"o": b["o"][-1], "h": b["h"][-1], "l": b["l"][-1], "v": b["v"][-1], "hi52": full["hi52"], "lo52": full["lo52"]}
+            got = light_row(old, b["d"], b["c"], day, b["d"][-1])
+            for k, v in full.items():
+                self.assertAlmostEqual(got[k], v, 3, k) if isinstance(v, float) else self.assertEqual(got[k], v, k)
+
+    def test_light_row_gives_up_when_a_session_is_missing(self):
+        b = bars()
+        old = {**quote_row("X:Y", "Y", b), "st": carry(b, len(b["c"]) - 3)}
+        self.assertIsNone(light_row(old, b["d"], b["c"], {}, b["d"][-1]))
+
+    def test_prices_carry_the_market_clock_not_the_build_time(self):
+        at, built = (datetime(2026, 12, 22, h, m, tzinfo=timezone.utc) for h, m in ((15, 4), (15, 40)))
+        self.assertEqual(rf.price_time(at.timestamp(), built), at.isoformat())
+        close, evening = (datetime(2026, 12, 22, h, 5, tzinfo=timezone.utc) for h in (21, 22))
+        self.assertEqual(rf.price_time(close.timestamp(), evening), evening.isoformat())
+        self.assertIsNone(rf.price_time(None, built))
+
+    def test_breadth_uses_trading_days_only(self):
+        """Weekend dates (from something that trades every day) once turned the whole series into zeros."""
+        cal = bars(300)["d"]
+        ts = [int(datetime.fromisoformat(d + "T15:00:00").replace(tzinfo=timezone.utc).timestamp()) for d in cal]
+        up = [100 + i for i in range(300)]
+        spark = lambda names: json.dumps({"spark": {"result": [{"symbol": n, "response": [{"meta": {}, "timestamp": ts, "indicators": {  # noqa: E731
+            "quote": [{"close": up if n != "D" else up[::-1]}]}}]} for n in names]}})
+        f = mock.Mock()
+        f.json = lambda path, **q: json.loads(spark(q["symbols"].split(",")))
+        out, _ = rf.breadth(f, ["A", "B", "C", "D"], cal)
+        self.assertEqual((out["n"], out["s5fi"][-1], out["s5th"][-1], out["add"][-1]), (4, [cal[-1], 75.0], [cal[-1], 75.0], [cal[-1], 2]))
+        self.assertTrue(all(date.fromisoformat(d).weekday() < 5 for d, _ in out["s5fi"]))
+
+
+if __name__ == "__main__":
+    unittest.main()
