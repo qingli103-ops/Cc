@@ -309,6 +309,8 @@ def main():
                    "hi52": meta.get("fiftyTwoWeekHigh"), "lo52": meta.get("fiftyTwoWeekLow")}
             if s5.get("d") == on and s5["m"][0] == 0:
                 day.update(o=s5["o"][0], vwap=session_vwap(s5))
+            elif old[s].get("date") == on:
+                day["o"] = old[s].get("day_o")
             if None not in (day["h"], day["l"], day["hi52"], day["lo52"]):
                 rows[s] = light_row(old[s], days, [by[d] for d in days], day, on)
             if s == "SP:SPX":
@@ -405,6 +407,10 @@ def main():
     docs["feed/extra"] = {"made": stamp, "asof": asof, "breadth": br, "market": extra.get("market") or prevx.get("market") or [], "news": news, "syms": syms,
                           "five": sorted(set(prevx.get("five") or []) | set(five))}
     today = {k: s[-1] for k, s in five.items() if s}
+    if today:
+        latest = max(s["d"] for s in today.values())
+        before = load(a.prev, "feed__today.json").get("b") or {}
+        today = {**{k: s for k, s in before.items() if s.get("d") == latest}, **today}
     if today:
         docs["feed/today"] = {"made": stamp, "b": today}
     for k, s in five.items():

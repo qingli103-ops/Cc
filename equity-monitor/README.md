@@ -13,7 +13,7 @@ python3 equity-monitor/refresh_feed.py --prev PREV --out OUT --mode full
 | `full` | once a day after the close | about 400 | the above plus every chart ticker's daily bars and 20 sessions of 5-minute bars |
 
 `PREV` holds what the page stores now, saved as `snap__latest.json` (required: it lists the symbols) and
-`feed__extra.json`. Add watchlist or portfolio tickers with `--symbols NYSE:BA,NASDAQ:AMD`.
+`feed__extra.json` and `feed__today.json`. Add watchlist or portfolio tickers with `--symbols NYSE:BA,NASDAQ:AMD`.
 
 `OUT/manifest.json` lists the documents to upload, already split into batches: `path` is where each one
 goes, `file` is its name in `OUT`. Write each with the version you last read.

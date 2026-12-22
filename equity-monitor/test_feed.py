@@ -92,6 +92,40 @@ class FeedTest(unittest.TestCase):
         self.assertEqual((x["breadth"], x["market"], x["news"]), (breadth, [{"id": "n"}], {"NVDA": [{"id": "m"}]}))
 
 
+    def test_a_quick_run_cut_short_keeps_todays_open_and_bars(self):
+        b = bars()
+        full = quote_row("NASDAQ:NVDA", "NVIDIA", b, 200, 1)
+        full["st"] = carry(b, len(b["c"]) - 1)
+        on = b["d"][-1]
+        old_bars = {"d": on, "m": [0], "o": [1], "h": [1], "l": [1], "c": [1], "v": [1]}
+        at = [int(datetime.fromisoformat(d + "T15:00:00").replace(tzinfo=timezone.utc).timestamp()) for d in b["d"]]
+        meta = {"exchangeTimezoneName": "America/New_York", "regularMarketTime": at[-1], "regularMarketDayHigh": b["h"][-1],
+                "regularMarketDayLow": b["l"][-1], "regularMarketVolume": 5, "fiftyTwoWeekHigh": full["hi52"], "fiftyTwoWeekLow": full["lo52"]}
+        spark = {"spark": {"result": [{"symbol": "NVDA", "response": [{"meta": meta, "timestamp": at, "indicators": {"quote": [{"close": b["c"]}]}}]}]}}
+        spy = {"chart": {"result": [{"meta": {}, "timestamp": [at[-1] - at[-1] % 86400 + 52200 + 3600 * h for h in (0, 1)],
+                                     "indicators": {"quote": [{k: [2, 2] for k in ("open", "high", "low", "close", "volume")}]}}]}}
+        p, o = tempfile.mkdtemp(), tempfile.mkdtemp()
+        row = {**full, "symbol": "AMEX:SPY", "ticker": "SPY"}
+        save(p, "snap__latest.json", {"quotes": [full, row], "sectors": [], "custom": [], "pf_quotes": []})
+        save(p, "feed__today.json", {"b": {"NVDA": old_bars}})
+
+        def answer(req, **k):
+            url = req.full_url
+            if "/spark" in url and "NVDA" in url:
+                return Reply(json.dumps(spark).encode())
+            if "/chart/SPY" in url and "5m" in url:
+                return Reply(json.dumps(spy).encode())
+            raise urllib.error.HTTPError(url, 404, "none", {}, None)
+        with mock.patch.object(rf.urllib.request, "urlopen", side_effect=answer), mock.patch("builtins.print"), \
+                mock.patch.object(sys, "argv", ["x", "--prev", p, "--out", o, "--mode", "quick", "--minutes", "1", "--pause", "0"]):
+            rf.main()
+        got = {r["ticker"]: r for r in load(o, "snap__latest.json")["quotes"]}["NVDA"]
+        self.assertEqual((got["day_o"], got["gap"], got["volume"]), (full["day_o"], full["gap"], 5))
+        kept = load(o, "feed__today.json")["b"]
+        self.assertEqual(sorted(kept), ["NVDA", "SPY"])
+        self.assertEqual(kept["NVDA"], old_bars)
+
+
 class NumbersTest(unittest.TestCase):
     def test_light_row_equals_full_row(self):
         for seed in range(20):
