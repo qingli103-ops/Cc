@@ -166,6 +166,18 @@ class PublishTest(unittest.TestCase):
         self.assertEqual({w["path"]: w.get("ifVersion") for w in json.loads(said[1])}, {"snap/latest": 7, "feed/extra": 3})
         self.assertTrue(all(os.path.isabs(w["file_path"]) and os.path.exists(w["file_path"]) for w in json.loads(said[1])))
 
+    def test_takes_folders_of_documents_and_versions_by_hand(self):
+        d, _ = self.run_quick(int(time.time()))
+        folder = os.path.join(d, "db", "snap")
+        os.makedirs(folder)
+        save(folder, "latest.json", {"asof": "x"})
+        self.assertEqual(rf.read_saved(["snap=" + folder]), {"snap/latest": ({"asof": "x"}, None)})
+        said = []
+        with mock.patch.object(sys, "argv", ["x", "--out", d, "--versions", "snap/latest=9", "feed/extra=4"]), \
+                mock.patch("builtins.print", side_effect=said.append):
+            upload_list.main()
+        self.assertEqual({w["path"]: w["ifVersion"] for w in json.loads(said[1])}, {"snap/latest": 9, "feed/extra": 4})
+
     def test_uploads_nothing_on_a_holiday_or_when_the_source_is_silent(self):
         self.assertIn("DO NOT UPLOAD: the US market has not traded today", self.run_quick(int(time.time()) - 3 * 86400)[1])
         self.assertIn("DO NOT UPLOAD: the source did not answer for the S&P 500", self.run_quick(0, answers=False)[1])

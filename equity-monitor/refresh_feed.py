@@ -263,10 +263,19 @@ def load(folder, name):
 
 
 def read_saved(specs):
-    """{"snap/latest": (document, version)} from the page's collections, each saved to a file: snap=/path feed=/path."""
+    """{"snap/latest": (document, version)} from the page's collections: snap=/path feed=/path.
+
+    A path is a folder of ID.json documents, or one file with a line for each {"id", "data", "version"}.
+    """
     out = {}
     for spec in specs:
         name, _, path = spec.partition("=")
+        if os.path.isdir(path):
+            for f in sorted(os.listdir(path)):
+                if f.endswith(".json"):
+                    with open(os.path.join(path, f), encoding="utf-8") as h:
+                        out[name + "/" + f[:-5]] = (json.load(h), None)
+            continue
         with open(path, encoding="utf-8") as f:
             for line in f:
                 if line.startswith("{"):
