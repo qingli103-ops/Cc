@@ -309,7 +309,9 @@ def main():
                    "hi52": meta.get("fiftyTwoWeekHigh"), "lo52": meta.get("fiftyTwoWeekLow")}
             if s5.get("d") == on and s5["m"][0] == 0:
                 day.update(o=s5["o"][0], vwap=session_vwap(s5))
-            elif old[s].get("date") == on:
+            if y.endswith(("=F", "-USD")):
+                day["o"] = None  # opens before 9:30, where these 5-minute bars start
+            if day.get("o") is None and old[s].get("date") == on:
                 day["o"] = old[s].get("day_o")
             if None not in (day["h"], day["l"], day["hi52"], day["lo52"]):
                 rows[s] = light_row(old[s], days, [by[d] for d in days], day, on)
