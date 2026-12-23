@@ -1,0 +1,430 @@
+//@version=6
+indicator("Unmitigated Bookmap-Pro MAX-Cave Diving System", overlay = true, max_boxes_count = 500, max_lines_count = 50, max_labels_count = 50)
+
+// ═══════════════════════════════════════════════════════════════════════════
+// v3.0
+// A level is the high or low of a completed "HL Interval" bar. It stays
+// unmitigated until price touches it.
+//
+// Every unmitigated high sits above all later highs (lows mirror this), so the
+// levels form a stack whose top is always the nearest one. Only the top has to
+// be tested on each bar, and "1st, 2nd, 3rd" means nearest to furthest.
+//
+// Everything is built from chart bars. There are no request.security() calls,
+// so nothing looks ahead.
+// ═══════════════════════════════════════════════════════════════════════════
+
+// === SESSION & TIMEFRAME ===
+G_SESS = "📅 Session & Timeframe"
+interval = input.timeframe("15", "HL Interval", group = G_SESS,
+     tooltip = "Bars whose highs and lows become levels. If this is below the chart timeframe, the chart timeframe is used.")
+rollover_hour = input.int(18, "Session Rollover Hour", minval = 0, maxval = 23, group = G_SESS,
+     tooltip = "Level age goes up by 1 each time a new session starts. 18 = 6PM New York, the CME Globex open.")
+rollover_tz = input.string("America/New_York", "Rollover Timezone", group = G_SESS,
+     options = ["America/New_York", "America/Chicago", "Europe/London", "Asia/Tokyo", "Etc/UTC"])
+
+// === LEVEL DISPLAY ===
+G_LVL = "📊 Level Display"
+levels_per_side = input.int(5, "Levels Per Side", minval = 1, maxval = 10, group = G_LVL)
+show_level_lines = input.bool(true, "Show Level Lines", group = G_LVL)
+show_level_labels = input.bool(true, "Show Level Labels", group = G_LVL)
+label_offset = input.int(5, "Label Offset (bars)", minval = 0, maxval = 50, group = G_LVL)
+line_width = input.int(1, "Level Line Width", minval = 1, maxval = 4, group = G_LVL,
+     tooltip = "Ancient levels and levels in proximity are drawn 1 px thicker.")
+line_style_input = input.string("Solid", "Level Line Style", options = ["Solid", "Dashed", "Dotted"], group = G_LVL)
+
+// === AGE COLORS ===
+G_AGE = "🎨 Age Colors"
+age_med = input.int(2, "Medium From (sessions)", minval = 1, group = G_AGE)
+age_old = input.int(4, "Old From (sessions)", minval = 1, group = G_AGE)
+age_ancient = input.int(7, "Ancient From (sessions)", minval = 1, group = G_AGE)
+color_new_high = input.color(#ff1744, "High - New", group = G_AGE)
+color_med_high = input.color(#f06292, "High - Medium", group = G_AGE)
+color_old_high = input.color(#c2185b, "High - Old", group = G_AGE)
+color_ancient_high = input.color(#d500f9, "High - Ancient", group = G_AGE)
+color_new_low = input.color(#00e676, "Low - New", group = G_AGE)
+color_med_low = input.color(#26a69a, "Low - Medium", group = G_AGE)
+color_old_low = input.color(#2f7f9f, "Low - Old", group = G_AGE)
+color_ancient_low = input.color(#2979ff, "Low - Ancient", group = G_AGE)
+
+// === BANDS ===
+G_BAND = "🎯 Band Settings"
+band_mode = input.string("1st-2nd", "Band Mode", options = ["1st-2nd", "1st-3rd", "2nd-3rd", "Disabled"], group = G_BAND,
+     tooltip = "Which two levels form the band")
+band_style = input.string("Heat", "Band Style", options = ["Heat", "Clean"], group = G_BAND,
+     tooltip = "Heat: one translucent box per bar, so a band gets denser the longer it holds (v2 look).\n\nClean: one box per band, drawn slightly more opaque. Reaches much further back, because it uses far fewer boxes.")
+max_boxes = input.int(245, "Max Boxes Per Side", minval = 10, maxval = 245, group = G_BAND,
+     tooltip = "TradingView allows 500 boxes per script, shared by both sides.")
+upper_band_color = input.color(color.new(#880e4f, 95), "Upper Band Color", group = G_BAND)
+upper_band_border_color = input.color(color.new(#880e4f, 50), "Upper Band Border", group = G_BAND)
+upper_band_border_width = input.int(1, "Upper Band Border Width", minval = 0, maxval = 4, group = G_BAND)
+lower_band_color = input.color(color.new(#204b5f, 95), "Lower Band Color", group = G_BAND)
+lower_band_border_color = input.color(color.new(#204b5f, 50), "Lower Band Border", group = G_BAND)
+lower_band_border_width = input.int(1, "Lower Band Border Width", minval = 0, maxval = 4, group = G_BAND)
+
+// === PROXIMITY & ALERTS ===
+G_PROX = "⚠️ Proximity & Alerts"
+enable_proximity_alerts = input.bool(true, "Highlight Levels In Proximity", group = G_PROX)
+proximity_mode = input.string("Points", "Threshold Unit", options = ["Points", "ATR"], group = G_PROX,
+     tooltip = "Points: a fixed distance.\nATR: a multiple of the 14-bar ATR, so one setting works across symbols and timeframes.")
+proximity_points = input.float(5.0, "Threshold (points)", minval = 0.0, group = G_PROX)
+proximity_atr = input.float(0.5, "Threshold (x ATR)", minval = 0.0, step = 0.1, group = G_PROX)
+alert_color = input.color(color.yellow, "Highlight Color", group = G_PROX)
+alert_on_proximity = input.bool(true, "Alert: Price Near Level", group = G_PROX,
+     tooltip = "To receive alerts, create one on this indicator with the condition \"Any alert() function call\".")
+alert_on_sweep = input.bool(true, "Alert: Level Swept", group = G_PROX)
+alert_min_age = input.int(1, "Min Level Age For Alerts (sessions)", minval = 0, group = G_PROX,
+     tooltip = "Levels younger than this never trigger an alert. 0 includes levels from the current session, which fires often.")
+
+// === TABLE ===
+G_TBL = "📋 Table Settings"
+show_table = input.bool(true, "Show Table", group = G_TBL)
+table_location = input.string("Bottom Right", "Table Location", options = ["Top Left", "Top Right", "Bottom Left", "Bottom Right"], group = G_TBL)
+table_text_size = input.string("Normal", "Text Size", options = ["Tiny", "Small", "Normal", "Large"], group = G_TBL)
+table_text_color = input.color(color.white, "Text Color", group = G_TBL)
+show_percentage = input.bool(true, "Show % Distance", group = G_TBL)
+show_stats_row = input.bool(true, "Show Statistics Row", group = G_TBL, tooltip = "Total unmitigated levels on each side")
+
+// ═══════════════════════════════════════════════════════════════════════════
+// TYPES & HELPERS
+// ═══════════════════════════════════════════════════════════════════════════
+
+type Level
+    float price
+    int start_time // time of the chart bar that printed the high or low
+    int session    // session the level was printed in
+
+f_line_style(string s) =>
+    switch s
+        "Dashed" => line.style_dashed
+        "Dotted" => line.style_dotted
+        => line.style_solid
+
+f_position(string s) =>
+    switch s
+        "Top Left" => position.top_left
+        "Top Right" => position.top_right
+        "Bottom Left" => position.bottom_left
+        => position.bottom_right
+
+f_size(string s) =>
+    switch s
+        "Tiny" => size.tiny
+        "Small" => size.small
+        "Large" => size.large
+        => size.normal
+
+f_tf_name(string tf) =>
+    int s = timeframe.in_seconds(tf)
+    s < 60 ? str.tostring(s) + " sec" : s < 3600 ? str.tostring(s / 60) + " min" : s < 86400 ? str.tostring(s / 3600.0, "#.##") + "H" : tf
+
+f_age_color(int age, bool is_high) =>
+    if age >= age_ancient
+        is_high ? color_ancient_high : color_ancient_low
+    else if age >= age_old
+        is_high ? color_old_high : color_old_low
+    else if age >= age_med
+        is_high ? color_med_high : color_med_low
+    else
+        is_high ? color_new_high : color_new_low
+
+// Black or white text, whichever reads better on the background
+f_text_on(color bg) =>
+    0.299 * color.r(bg) + 0.587 * color.g(bg) + 0.114 * color.b(bg) > 150 ? color.black : color.white
+
+// n-th nearest level (0 = nearest), or na
+f_level(array<Level> stack, int n) =>
+    Level result = na
+    if stack.size() > n
+        result := stack.get(stack.size() - 1 - n)
+    result
+
+// ═══════════════════════════════════════════════════════════════════════════
+// SESSION COUNTER
+// ═══════════════════════════════════════════════════════════════════════════
+
+// Shift time so the rollover lands on midnight, then count date changes. This
+// needs no bar at the rollover hour itself, so stocks and daily charts work too.
+int shifted_time = time + (24 - rollover_hour) % 24 * 3600000
+int session_date = year(shifted_time, rollover_tz) * 10000 + month(shifted_time, rollover_tz) * 100 + dayofmonth(shifted_time, rollover_tz)
+
+var int session_count = 0
+if bar_index > 0 and session_date != session_date[1]
+    session_count += 1
+
+// ═══════════════════════════════════════════════════════════════════════════
+// LEVEL ENGINE
+// ═══════════════════════════════════════════════════════════════════════════
+
+bool interval_too_low = timeframe.in_seconds(interval) < timeframe.in_seconds()
+string level_tf = interval_too_low ? timeframe.period : interval
+bool is_new_tf = timeframe.change(level_tf)
+
+var array<Level> hi_stack = array.new<Level>()
+var array<Level> lo_stack = array.new<Level>()
+
+// Interval bar in progress
+var float tf_high = high
+var float tf_low = low
+var int tf_high_time = time
+var int tf_low_time = time
+
+// Last completed interval bar
+var float prev_tf_high = na
+var float prev_tf_low = na
+var float prev_tf_close = na
+
+float last_close = close[1]
+int last_session = nz(session_count[1])
+
+if is_new_tf and bar_index > 0
+    // The completed bar belongs to the previous chart bar's session, even when
+    // this bar opens a new one.
+    hi_stack.push(Level.new(tf_high, tf_high_time, last_session))
+    lo_stack.push(Level.new(tf_low, tf_low_time, last_session))
+    prev_tf_high := tf_high
+    prev_tf_low := tf_low
+    prev_tf_close := last_close
+    tf_high := high
+    tf_low := low
+    tf_high_time := time
+    tf_low_time := time
+else
+    if high > tf_high
+        tf_high := high
+        tf_high_time := time
+    if low < tf_low
+        tf_low := low
+        tf_low_time := time
+
+// Remove every level touched by this bar. Returns how many of them were old
+// enough to alert on, plus the price and age of the furthest one.
+f_sweep(array<Level> stack, bool is_high) =>
+    int count = 0
+    float price = na
+    int age = na
+    while stack.size() > 0
+        Level nearest = stack.last()
+        if is_high ? high < nearest.price : low > nearest.price
+            break
+        stack.pop()
+        int nearest_age = session_count - nearest.session
+        if nearest_age >= alert_min_age
+            count += 1
+            price := nearest.price
+            age := nearest_age
+    [count, price, age]
+
+[hi_swept, hi_swept_price, hi_swept_age] = f_sweep(hi_stack, true)
+[lo_swept, lo_swept_price, lo_swept_age] = f_sweep(lo_stack, false)
+
+// ═══════════════════════════════════════════════════════════════════════════
+// PROXIMITY & ALERTS
+// ═══════════════════════════════════════════════════════════════════════════
+
+float atr = ta.atr(14)
+float proximity = proximity_mode == "ATR" ? nz(atr) * proximity_atr : proximity_points
+
+f_is_near(float price) => math.abs(close - price) <= proximity
+
+// Nearest level old enough to alert on
+f_alert_level(array<Level> stack) =>
+    float price = na
+    int age = na
+    int n = stack.size()
+    if n > 0
+        for i = n - 1 to 0
+            Level lvl = stack.get(i)
+            if session_count - lvl.session >= alert_min_age
+                price := lvl.price
+                age := session_count - lvl.session
+                break
+    [price, age]
+
+[hi_alert_price, hi_alert_age] = f_alert_level(hi_stack)
+[lo_alert_price, lo_alert_age] = f_alert_level(lo_stack)
+
+// Fire on entering the zone, not on every bar spent inside it
+bool hi_near = f_is_near(hi_alert_price)
+bool lo_near = f_is_near(lo_alert_price)
+bool hi_near_event = hi_near and (not hi_near[1] or hi_alert_price != hi_alert_price[1])
+bool lo_near_event = lo_near and (not lo_near[1] or lo_alert_price != lo_alert_price[1])
+
+f_alert_text(string what, float price, int age) =>
+    syminfo.ticker + " " + what + " " + str.tostring(price, format.mintick) + " (" + str.tostring(age) + " sessions old). Price " + str.tostring(close, format.mintick)
+
+f_sweep_text(string side, int count, float price, int age) =>
+    f_alert_text(count > 1 ? "swept " + str.tostring(count) + " unmitigated " + side + "s, furthest" : "swept unmitigated " + side, price, age)
+
+if alert_on_proximity and hi_near_event
+    alert(f_alert_text("near unmitigated high", hi_alert_price, hi_alert_age), alert.freq_once_per_bar)
+if alert_on_proximity and lo_near_event
+    alert(f_alert_text("near unmitigated low", lo_alert_price, lo_alert_age), alert.freq_once_per_bar)
+if alert_on_sweep and hi_swept > 0
+    alert(f_sweep_text("high", hi_swept, hi_swept_price, hi_swept_age), alert.freq_once_per_bar)
+if alert_on_sweep and lo_swept > 0
+    alert(f_sweep_text("low", lo_swept, lo_swept_price, lo_swept_age), alert.freq_once_per_bar)
+
+// The same events as separate conditions in the alert dialog
+alertcondition(hi_near_event, "Near unmitigated high", "{{ticker}} near an unmitigated high. Price {{close}}")
+alertcondition(lo_near_event, "Near unmitigated low", "{{ticker}} near an unmitigated low. Price {{close}}")
+alertcondition(hi_swept > 0, "Unmitigated high swept", "{{ticker}} swept an unmitigated high. Price {{close}}")
+alertcondition(lo_swept > 0, "Unmitigated low swept", "{{ticker}} swept an unmitigated low. Price {{close}}")
+
+// ═══════════════════════════════════════════════════════════════════════════
+// BANDS
+// ═══════════════════════════════════════════════════════════════════════════
+
+var array<box> upper_bands = array.new<box>()
+var array<box> lower_bands = array.new<box>()
+
+int band_first = band_mode == "2nd-3rd" ? 1 : 0
+int band_second = band_mode == "1st-2nd" ? 1 : 2
+
+f_band(array<box> bands, array<Level> stack, color fill, color border, int border_w) =>
+    Level a = f_level(stack, band_first)
+    Level b = f_level(stack, band_second)
+    if not na(a) and not na(b)
+        float top = math.max(a.price, b.price)
+        float bottom = math.min(a.price, b.price)
+        int left = math.min(a.start_time, b.start_time)
+        // Clean: extend this band's existing box. It may not be the latest one,
+        // because a band returns once the newer level in front of it is swept.
+        int found = -1
+        if band_style == "Clean" and bands.size() > 0
+            for i = bands.size() - 1 to 0
+                box bx = bands.get(i)
+                if bx.get_top() == top and bx.get_bottom() == bottom and bx.get_left() == left
+                    found := i
+                    break
+        if found >= 0
+            box current = bands.remove(found)
+            current.set_right(time)
+            bands.push(current)
+        else
+            color bg = band_style == "Clean" ? color.new(fill, math.max(0, color.t(fill) - 15)) : fill
+            bands.push(box.new(left, top, time, bottom, border_color = border, border_width = border_w, bgcolor = bg, xloc = xloc.bar_time))
+            if bands.size() > max_boxes
+                box.delete(bands.shift())
+
+if band_mode != "Disabled"
+    f_band(upper_bands, hi_stack, upper_band_color, upper_band_border_color, upper_band_border_width)
+    f_band(lower_bands, lo_stack, lower_band_color, lower_band_border_color, lower_band_border_width)
+
+// ═══════════════════════════════════════════════════════════════════════════
+// LEVEL LINES & LABELS
+// ═══════════════════════════════════════════════════════════════════════════
+
+var array<line> level_lines = array.new<line>()
+var array<label> level_labels = array.new<label>()
+
+f_draw_levels(array<Level> stack, bool is_high) =>
+    int right = time + label_offset * timeframe.in_seconds() * 1000
+    for i = 0 to levels_per_side - 1
+        Level lvl = f_level(stack, i)
+        if not na(lvl)
+            int age = session_count - lvl.session
+            bool near = enable_proximity_alerts and f_is_near(lvl.price)
+            color clr = near ? alert_color : f_age_color(age, is_high)
+            if show_level_lines
+                int w = line_width + (near or age >= age_ancient ? 1 : 0)
+                level_lines.push(line.new(lvl.start_time, lvl.price, right, lvl.price, xloc = xloc.bar_time, color = clr, width = w, style = f_line_style(line_style_input)))
+            if show_level_labels
+                string txt = str.tostring(lvl.price, format.mintick) + " (" + str.tostring(age) + "d)"
+                level_labels.push(label.new(right, lvl.price, txt, xloc = xloc.bar_time, style = label.style_label_left, color = clr, textcolor = f_text_on(clr), size = size.small))
+
+if barstate.islast
+    while level_lines.size() > 0
+        line.delete(level_lines.pop())
+    while level_labels.size() > 0
+        label.delete(level_labels.pop())
+    f_draw_levels(hi_stack, true)
+    f_draw_levels(lo_stack, false)
+
+// ═══════════════════════════════════════════════════════════════════════════
+// TABLE
+// ═══════════════════════════════════════════════════════════════════════════
+
+int cols = show_percentage ? 5 : 4
+int mid_row = levels_per_side + 1
+int stats_row = 2 * levels_per_side + 2
+string txt_size = f_size(table_text_size)
+
+var table data_table = show_table ? table.new(f_position(table_location), cols, stats_row + 1, color.rgb(50, 50, 50, 80), border_width = 1) : na
+
+f_cell(int col, int row, string txt, color txt_color, color bg = na, string tip = "") =>
+    data_table.cell(col, row, txt, text_size = txt_size, text_color = txt_color, bgcolor = bg, tooltip = tip)
+
+f_level_row(int row, int n, array<Level> stack, bool is_high) =>
+    Level lvl = f_level(stack, n)
+    string arrows = str.repeat(is_high ? "↑" : "↓", n + 1)
+    if na(lvl)
+        f_cell(0, row, arrows, color.white, color.gray)
+        for c = 1 to cols - 1
+            f_cell(c, row, "N/A", color.gray)
+    else
+        int age = session_count - lvl.session
+        float delta = lvl.price - close
+        bool near = enable_proximity_alerts and f_is_near(lvl.price)
+        color bg = f_age_color(age, is_high)
+        color dist_color = is_high ? color.red : color.green
+        string sign = delta > 0 ? "+" : ""
+        f_cell(0, row, arrows + (near ? "⚠️" : ""), f_text_on(bg), bg)
+        f_cell(1, row, str.tostring(lvl.price, format.mintick), table_text_color)
+        f_cell(2, row, sign + str.tostring(delta, format.mintick), dist_color)
+        f_cell(3, row, str.tostring(age), table_text_color)
+        if show_percentage
+            f_cell(4, row, sign + str.tostring(delta / close * 100, "0.00") + "%", dist_color)
+
+if show_table and show_stats_row and barstate.isfirst
+    data_table.merge_cells(0, stats_row, cols - 1, stats_row)
+
+if show_table and barstate.islast
+    f_cell(0, 0, "Level", table_text_color, color.gray)
+    f_cell(1, 0, "$", table_text_color, color.gray)
+    f_cell(2, 0, "Pts", table_text_color, color.gray)
+    f_cell(3, 0, "Age", table_text_color, color.gray, "Sessions since the level was printed")
+    if show_percentage
+        f_cell(4, 0, "%", table_text_color, color.gray)
+
+    // Furthest high at the top, furthest low at the bottom, price in the middle
+    for i = 0 to levels_per_side - 1
+        f_level_row(mid_row - 1 - i, i, hi_stack, true)
+        f_level_row(mid_row + 1 + i, i, lo_stack, false)
+
+    // Interval row: direction, distance between nearest high and low, Strat bar type
+    bool broke_high = tf_high > prev_tf_high
+    bool broke_low = tf_low < prev_tf_low
+    string strat = broke_high and broke_low ? "3" : broke_high ? "2U" : broke_low ? "2D" : "1"
+    color strat_color = strat == "3" ? color.yellow : strat == "2U" ? color.lime : strat == "2D" ? color.red : color.gray
+    Level nearest_hi = f_level(hi_stack, 0)
+    Level nearest_lo = f_level(lo_stack, 0)
+    string range_text = "N/A"
+    if not na(nearest_hi) and not na(nearest_lo)
+        range_text := "Δ " + str.tostring(nearest_hi.price - nearest_lo.price, format.mintick)
+    color mid_bg = color.rgb(120, 123, 134, 67)
+    f_cell(0, mid_row, f_tf_name(level_tf) + (interval_too_low ? " *" : ""), table_text_color, mid_bg,
+         interval_too_low ? "HL Interval is below the chart timeframe, so the chart timeframe is used." : "")
+    f_cell(1, mid_row, close > prev_tf_close ? "🟢" : "🔴", table_text_color, mid_bg)
+    f_cell(2, mid_row, range_text, color.yellow, mid_bg, "Nearest high minus nearest low")
+    f_cell(3, mid_row, strat, strat_color, mid_bg, "Strat type of the current interval bar")
+    if show_percentage
+        f_cell(4, mid_row, "", table_text_color, mid_bg)
+
+    if show_stats_row
+        f_cell(0, stats_row, "📊 " + str.tostring(hi_stack.size()) + "↑ / " + str.tostring(lo_stack.size()) + "↓", color.yellow, color.rgb(30, 30, 30, 50))
+
+// ═══════════════════════════════════════════════════════════════════════════
+// DATA WINDOW
+// ═══════════════════════════════════════════════════════════════════════════
+
+Level top_hi = f_level(hi_stack, 0)
+Level top_lo = f_level(lo_stack, 0)
+float nearest_high = na
+float nearest_low = na
+if not na(top_hi)
+    nearest_high := top_hi.price
+if not na(top_lo)
+    nearest_low := top_lo.price
+plot(nearest_high, "Nearest Unmitigated High", display = display.data_window)
+plot(nearest_low, "Nearest Unmitigated Low", display = display.data_window)
