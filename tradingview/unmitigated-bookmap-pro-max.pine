@@ -2,7 +2,7 @@
 indicator("Unmitigated Bookmap-Pro MAX-Cave Diving System", overlay = true, max_boxes_count = 500, max_lines_count = 50, max_labels_count = 50)
 
 // ═══════════════════════════════════════════════════════════════════════════
-// v3.2
+// v3.3
 // A level is the high or low of a completed "HL Interval" bar. It stays
 // unmitigated until price touches it.
 //
@@ -67,7 +67,9 @@ lower_band_border_width = input.int(1, "Lower Band Border Width", minval = 0, ma
 // === MIDLINE ===
 G_MID = "⚖️ Midline"
 show_midline = input.bool(true, "Show Midline", group = G_MID,
-     tooltip = "Halfway between the nearest unmitigated high and the nearest unmitigated low. If one side has no active level, the last midline is held.")
+     tooltip = "Halfway between the nearest unmitigated high and the nearest unmitigated low that meet the minimum age. If one side has none, the last midline is held.")
+midline_min_age = input.int(1, "Midline Min Level Age (sessions)", minval = 0, group = G_MID,
+     tooltip = "1 or more: calmer, because levels from the current session are ignored.\n0: uses the nearest level of any age, so the midline moves and changes color far more often.")
 color_candles = input.bool(true, "Color Candles By Midline", group = G_MID,
      tooltip = "Colors each candle by which side of the midline it closed on. This replaces the usual up/down candle colors.")
 midline_width = input.int(2, "Midline Width", minval = 1, maxval = 4, group = G_MID)
@@ -242,22 +244,22 @@ float proximity = proximity_mode == "ATR" ? nz(atr) * proximity_atr : proximity_
 
 f_is_near(float price) => math.abs(close - price) <= proximity
 
-// Nearest level old enough to alert on
-f_alert_level(array<Level> stack) =>
+// Price and age of the nearest level at least min_age sessions old
+f_nearest_aged(array<Level> stack, int min_age) =>
     float price = na
     int age = na
     int n = stack.size()
     if n > 0
         for i = n - 1 to 0
             Level lvl = stack.get(i)
-            if session_count - lvl.session >= alert_min_age
+            if session_count - lvl.session >= min_age
                 price := lvl.price
                 age := session_count - lvl.session
                 break
     [price, age]
 
-[hi_alert_price, hi_alert_age] = f_alert_level(hi_stack)
-[lo_alert_price, lo_alert_age] = f_alert_level(lo_stack)
+[hi_alert_price, hi_alert_age] = f_nearest_aged(hi_stack, alert_min_age)
+[lo_alert_price, lo_alert_age] = f_nearest_aged(lo_stack, alert_min_age)
 
 // Fire on entering the zone, not on every bar spent inside it
 bool hi_near = f_is_near(hi_alert_price)
@@ -461,10 +463,13 @@ plot(nearest_low, "Nearest Unmitigated Low", display = display.data_window)
 // MIDLINE
 // ═══════════════════════════════════════════════════════════════════════════
 
-// Keeps its last value while either side has no active level
+[midline_high, _] = f_nearest_aged(hi_stack, midline_min_age)
+[midline_low, _] = f_nearest_aged(lo_stack, midline_min_age)
+
+// Keeps its last value while either side has no level old enough
 var float midline = na
-if not na(nearest_high) and not na(nearest_low)
-    midline := math.avg(nearest_high, nearest_low)
+if not na(midline_high) and not na(midline_low)
+    midline := math.avg(midline_high, midline_low)
 
 // 1 = above, -1 = below. A close exactly on the midline keeps the previous side.
 var int midline_side = 0
