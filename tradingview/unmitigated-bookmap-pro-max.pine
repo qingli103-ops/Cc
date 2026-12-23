@@ -2,7 +2,7 @@
 indicator("Unmitigated Bookmap-Pro MAX-Cave Diving System", overlay = true, max_boxes_count = 500, max_lines_count = 50, max_labels_count = 50)
 
 // ═══════════════════════════════════════════════════════════════════════════
-// v3.0
+// v3.1
 // A level is the high or low of a completed "HL Interval" bar. It stays
 // unmitigated until price touches it.
 //
@@ -53,6 +53,8 @@ band_mode = input.string("1st-2nd", "Band Mode", options = ["1st-2nd", "1st-3rd"
      tooltip = "Which two levels form the band")
 band_style = input.string("Heat", "Band Style", options = ["Heat", "Clean"], group = G_BAND,
      tooltip = "Heat: one translucent box per bar, so a band gets denser the longer it holds (v2 look).\n\nClean: one box per band, drawn slightly more opaque. Reaches much further back, because it uses far fewer boxes.")
+hide_mitigated = input.bool(true, "Hide Mitigated Bands", group = G_BAND,
+     tooltip = "Delete a band once price touches its nearest level. The freed boxes go to live bands, so more of them stay on the chart.")
 max_boxes = input.int(245, "Max Boxes Per Side", minval = 10, maxval = 245, group = G_BAND,
      tooltip = "TradingView allows 500 boxes per script, shared by both sides.")
 upper_band_color = input.color(color.new(#880e4f, 95), "Upper Band Color", group = G_BAND)
@@ -197,9 +199,11 @@ else
         tf_low := low
         tf_low_time := time
 
-// Remove every level touched by this bar. Returns how many of them were old
-// enough to alert on, plus the price and age of the furthest one.
+// Remove every level touched by this bar. Returns how many were removed, how
+// many of those were old enough to alert on, and the price and age of the
+// furthest one that was.
 f_sweep(array<Level> stack, bool is_high) =>
+    int removed = 0
     int count = 0
     float price = na
     int age = na
@@ -208,15 +212,16 @@ f_sweep(array<Level> stack, bool is_high) =>
         if is_high ? high < nearest.price : low > nearest.price
             break
         stack.pop()
+        removed += 1
         int nearest_age = session_count - nearest.session
         if nearest_age >= alert_min_age
             count += 1
             price := nearest.price
             age := nearest_age
-    [count, price, age]
+    [removed, count, price, age]
 
-[hi_swept, hi_swept_price, hi_swept_age] = f_sweep(hi_stack, true)
-[lo_swept, lo_swept_price, lo_swept_age] = f_sweep(lo_stack, false)
+[hi_removed, hi_swept, hi_swept_price, hi_swept_age] = f_sweep(hi_stack, true)
+[lo_removed, lo_swept, lo_swept_price, lo_swept_age] = f_sweep(lo_stack, false)
 
 // ═══════════════════════════════════════════════════════════════════════════
 // PROXIMITY & ALERTS
@@ -306,6 +311,19 @@ f_band(array<box> bands, array<Level> stack, color fill, color border, int borde
             bands.push(box.new(left, top, time, bottom, border_color = border, border_width = border_w, bgcolor = bg, xloc = xloc.bar_time))
             if bands.size() > max_boxes
                 box.delete(bands.shift())
+
+// Delete every band whose nearest level was touched by this bar
+f_purge_bands(array<box> bands, bool is_high) =>
+    if bands.size() > 0
+        for i = bands.size() - 1 to 0
+            box bx = bands.get(i)
+            if is_high ? high >= bx.get_bottom() : low <= bx.get_top()
+                box.delete(bands.remove(i))
+
+if hide_mitigated and hi_removed > 0
+    f_purge_bands(upper_bands, true)
+if hide_mitigated and lo_removed > 0
+    f_purge_bands(lower_bands, false)
 
 if band_mode != "Disabled"
     f_band(upper_bands, hi_stack, upper_band_color, upper_band_border_color, upper_band_border_width)
