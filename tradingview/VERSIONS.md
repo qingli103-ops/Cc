@@ -13,3 +13,5 @@ edited. Every change, however small, gets a new version and a new row here.
 
 The full name shows in the indicator's title, and the version number shows in
 the chart legend, for example "Cave Diving MAX v3.3".
+
+One-page guide for v3.3: `cave-diving-max-v3.3-guide.pdf`
